@@ -138,6 +138,13 @@ try {
   const after = (await call("list_projects")).json;
   const untouched = before.filter((p) => p.path !== PROJECT);
   check("projetos do usuário continuam abertos", untouched.every((u) => after.some((a) => a.path === u.path)), untouched.map((u) => u.name));
+
+  // Fecha o projeto de teste para não disputar o projeto ativo com outras sessões/plugins.
+  if (process.env.E2E_KEEP_OPEN !== "1") {
+    const cl = (await call("close_project", { project_path: PROJECT, save: true })).json;
+    const final = (await call("list_projects")).json;
+    check("projeto TESTE fechado", cl.closed !== false && !final.some((p) => p.path === PROJECT), final.map((p) => p.name));
+  }
 } catch (e) {
   exitCode = 1;
   report.error = String(e.message || e);

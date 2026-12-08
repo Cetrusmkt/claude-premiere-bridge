@@ -11,7 +11,7 @@ const uxp = require("uxp");
 
 const PORT = 47653;
 const URLS = [`ws://127.0.0.1:${PORT}`, `ws://localhost:${PORT}`];
-const PLUGIN_VERSION = "0.1.0";
+const PLUGIN_VERSION = "0.1.1";
 const GRANTS_KEY = "claudeBridge.grants.v1";
 
 const $ = (id) => document.getElementById(id);
@@ -160,13 +160,17 @@ function send(obj) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
 
+let lastErr = "";
 function connect() {
   const url = URLS[urlIdx % URLS.length];
   let opened = false;
   try {
     ws = new WebSocket(url);
   } catch (e) {
-    log(`WebSocket falhou: ${e}`, "err");
+    const m = `WebSocket falhou (${url}): ${e}`;
+    if (m !== lastErr) log(m, "err");
+    lastErr = m;
+    urlIdx++;
     setTimeout(connect, 3000);
     return;
   }
