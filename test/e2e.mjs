@@ -17,7 +17,9 @@ const OUT = path.join(ROOT, "test", "out", `run_${stamp}`);
 const PROJECT = path.join(OUT, `TESTE_bridge_${stamp}.prproj`);
 const MOGRT =
   process.env.E2E_MOGRT ||
-  "/Volumes/SSD_CACHE_Macmini-01/SOFTS/Adobe Premiere Pro 2026/Adobe Premiere Pro 2026.app/Contents/Essential Graphics/Basic Title.mogrt";
+  // MOGRT do After Effects (mesmo tipo dos templates da marca, .aegraphic), que vem com o Premiere
+  "/Volumes/SSD_CACHE_Macmini-01/SOFTS/Adobe Premiere Pro 2026/Adobe Premiere Pro 2026.app/Contents/Essential Graphics/[AE] Sports Package/Sports Lower Third Side.mogrt";
+const TEXT_PARAM = process.env.E2E_TEXT_PARAM || "Title";
 const NEW_TEXT = "TESTE CLAUDE BRIDGE";
 fs.mkdirSync(OUT, { recursive: true });
 
@@ -92,17 +94,8 @@ try {
 
   const mg = (await call("import_mogrt", { project_path: PROJECT, sequence: "TESTE_9x16", mogrt_path: MOGRT, time: 2.5, video_track: 2, audio_track: 3, duration: 3 })).json;
   report.mogrt = mg;
-  const insp = (await call("inspect_clip", { project_path: PROJECT, sequence: "TESTE_9x16", track: 2, clip_index: 0 })).json;
-  report.mogrt_params = insp;
-  // escolhe o primeiro parâmetro de texto (valor string JSON ou MogrtText)
-  let textParam = null;
-  for (const c of insp.components) for (const p of c.params) {
-    if (!textParam && typeof p.value === "string" && /textEditValue|"mText|fontEditValue/.test(p.value)) textParam = p.name;
-  }
-  if (!textParam) for (const c of insp.components) for (const p of c.params) {
-    if (!textParam && /text|título|title/i.test(p.name) && c.matchName !== "AE.ADBE Motion") textParam = p.name;
-  }
-  check("parâmetro de texto do MOGRT encontrado", !!textParam, textParam);
+  const textParam = TEXT_PARAM;
+  check("Graphic Parameters do MOGRT disponíveis", (mg.graphic_params || []).includes(textParam), mg.graphic_params);
   const mt = (await call("set_mogrt_text", { project_path: PROJECT, sequence: "TESTE_9x16", track: 2, clip_index: 0, texts: { [textParam]: NEW_TEXT } })).json;
   report.mogrt_text = mt;
   check("texto do MOGRT trocado", mt.results.every((r) => r.ok) && JSON.stringify(mt.results).includes(NEW_TEXT), mt.results);
