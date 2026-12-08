@@ -1,0 +1,23 @@
+{
+  "name": "claude-premiere-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ponte local MCP <-> WebSocket <-> plugin UXP do Adobe Premiere Pro",
+  "type": "module",
+  "bin": {
+    "claude-premiere-bridge": "server/index.mjs"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "pack:ccx": "node scripts/pack-ccx.mjs",
+    "e2e": "node test/e2e.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  }
+}

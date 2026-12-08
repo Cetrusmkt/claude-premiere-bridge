@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { font-family: sans-serif; font-size: 12px; color: #ddd; background: #232323; padding: 8px; margin: 0; }
+      h1 { font-size: 13px; margin: 0 0 6px 0; }
+      .row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+      .dot { width: 10px; height: 10px; border-radius: 5px; background: #a33; }
+      .dot.on { background: #3a3; }
+      .box { border: 1px solid #444; border-radius: 4px; padding: 6px; margin-bottom: 8px; }
+      #confirm { display: none; border-color: #d97757; background: #3a2a22; }
+      #confirm .msg { margin-bottom: 6px; white-space: pre-wrap; }
+      button { font-size: 12px; padding: 3px 10px; margin-right: 6px; }
+      #log { height: 180px; overflow-y: scroll; font-family: monospace; font-size: 10px; white-space: pre-wrap; background: #1b1b1b; padding: 4px; }
+      .grant { display: flex; justify-content: space-between; align-items: center; font-size: 11px; margin: 2px 0; }
+      .muted { color: #888; font-size: 11px; }
+      .err { color: #e77; }
+    </style>
+  </head>
+  <body>
+    <h1>Claude Bridge</h1>
+    <div class="row"><div id="dot" class="dot"></div><span id="status">desconectado</span></div>
+    <div id="confirm" class="box">
+      <div class="msg" id="confirmMsg"></div>
+      <button id="btnAllow">Permitir</button><button id="btnDeny">Negar</button>
+    </div>
+    <div class="box">
+      <div><b>Projetos liberados para escrita</b></div>
+      <div id="grants" class="muted">nenhum</div>
+    </div>
+    <div class="box">
+      <div class="row"><b>Log</b><span class="muted" id="handlersInfo"></span></div>
+      <div id="log"></div>
+    </div>
+    <script src="main.js"></script>
+  </body>
+</html>

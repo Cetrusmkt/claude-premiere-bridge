@@ -1,0 +1,7 @@
+node_modules/
+*.ccx
+test/media/
+test/out/
+.DS_Store
+dist/
+bridge.log
