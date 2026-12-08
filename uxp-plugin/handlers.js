@@ -111,7 +111,7 @@ module.exports = function createHandlers(ctx) {
       if (t === C.BIN || t === C.ROOT) return "bin";
       if (t === C.CLIP || t === C.COMPOUND || t === C.FILE) return "clip";
     }
-    // Valores observados na 26.5 (ver docs/LIMITACOES.md): 1 = clip, 2 = bin, 3 = root, 4 = file
+    // Valores observados na 26.5.3: 1 = clip/sequência, 2 = bin. (3 = root e 4 = file são suposição.)
     if (t === 2 || t === 3) return "bin";
     if (t === 1 || t === 4) return "clip";
     return null;
@@ -607,7 +607,20 @@ module.exports = function createHandlers(ctx) {
             ctx.log(`não ajustei duração do MOGRT: ${e}`);
           }
         }
-        return { inserted: items.length, clip: await describeClip(v) };
+        // Os "Graphic Parameters" (AE.ADBE Capsule) só aparecem na cadeia de componentes alguns
+        // instantes depois da inserção: espera até 5 s para o clipe já sair editável.
+        let comps = [];
+        for (let i = 0; i < 20; i++) {
+          try {
+            const ch = await v.getComponentChain();
+            comps = await components(ch);
+            if (comps.some((c) => c.matchName === "AE.ADBE Capsule" || (c.matchName !== "AE.ADBE Opacity" && c.matchName !== "AE.ADBE Motion"))) break;
+          } catch (e) {}
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        const params = [];
+        for (const c of comps) if (c.matchName !== "AE.ADBE Opacity" && c.matchName !== "AE.ADBE Motion") for (const pr of c.params) if (pr.name) params.push(pr.name);
+        return { inserted: items.length, clip: await describeClip(v), graphic_params: params };
       },
     },
 
@@ -627,28 +640,22 @@ module.exports = function createHandlers(ctx) {
             continue;
           }
           const cur = await target.getStartValue();
-          let kf;
-          // 27.0+: MogrtText
-          if (ppro.MogrtText && cur && cur.constructor && cur.constructor.name === "MogrtText") {
-            try { cur.setText ? cur.setText(text) : (cur.text = text); } catch (e) {}
-            kf = () => target.createKeyframe(cur);
-          } else {
-            // 26.x: o valor é uma string JSON (mesmo formato do ExtendScript: {"textEditValue": ...})
-            const raw = cur && cur.value !== undefined ? (cur.value.value !== undefined ? cur.value.value : cur.value) : cur;
-            let newVal = text;
-            if (typeof raw === "string" && raw.trim().startsWith("{")) {
-              try {
-                const obj = JSON.parse(raw);
-                if ("textEditValue" in obj) obj.textEditValue = text;
-                else if ("mTextParam" in obj && obj.mTextParam) obj.mTextParam.mStyleSheet = obj.mTextParam.mStyleSheet;
-                newVal = JSON.stringify(obj);
-              } catch (e) {}
-            }
-            kf = () => target.createKeyframe(newVal);
+          // 27.0+: o valor é um MogrtText (getText/setText). Na 26.x getStartValue devolve null para
+          // texto e createKeyframe(string) dá "Illegal Parameter type": não há como editar pela UXP.
+          if (!(cur && typeof cur.setText === "function")) {
+            results.push({
+              name,
+              ok: false,
+              needs_fallback: true,
+              error: `a UXP do Premiere ${uxp.host && uxp.host.version} não edita texto de MOGRT (MogrtText só existe a partir do 27.0)`,
+            });
+            continue;
           }
           try {
-            tx(p, `texto ${name}`, () => [target.createSetValueAction(kf(), true)]);
-            results.push({ name, ok: true, now: await paramValue(target) });
+            cur.setText(text);
+            tx(p, `texto ${name}`, () => [target.createSetValueAction(target.createKeyframe(cur), true)]);
+            const now = await target.getStartValue();
+            results.push({ name, ok: true, now: now && now.getText ? now.getText() : null });
           } catch (e) {
             results.push({ name, ok: false, error: String(e && e.message ? e.message : e) });
           }

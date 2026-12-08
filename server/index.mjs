@@ -115,14 +115,24 @@ server.registerTool(
   "bridge_status",
   { description: "Estado da ponte: se o painel do Premiere está conectado, versões e modo (owner/relay).", inputSchema: {} },
   async () => {
-    const st = hub.status();
-    if (st.panelConnected) {
-      try {
-        st.ping = await hub.call("ping", {}, 5000);
-      } catch (e) {
-        st.ping = `falhou: ${e.message}`;
-      }
+    let ping;
+    try {
+      ping = await hub.call("ping", {}, 5000);
+    } catch (e) {
+      ping = `falhou: ${e.message}`;
     }
+    // status depois do ping: em modo relay a conexão com a instância dona só existe após a 1ª chamada
+    let cepPing;
+    try {
+      cepPing = await hub.call("version", {}, 5000, "cep");
+    } catch (e) {
+      cepPing = `indisponível: ${e.message}`;
+    }
+    const st = hub.status();
+    st.ping = ping;
+    st.panelConnected = typeof ping === "object" && ping?.pong === true;
+    st.extendscript = cepPing;
+    st.cepConnected = typeof cepPing === "object" && !!cepPing?.version;
     return ok(st);
   }
 );
@@ -351,7 +361,9 @@ server.registerTool(
 server.registerTool(
   "set_mogrt_text",
   {
-    description: "Troca textos de um MOGRT na timeline. texts = {nome do parâmetro (como aparece em Essential Graphics/inspect_clip): novo texto}.",
+    description:
+      "Troca textos de um MOGRT (do After Effects) na timeline. texts = {nome do parâmetro em Essential Graphics: novo texto}. " +
+      "Usa a UXP no Premiere 27+; no 26.x cai no fallback ExtendScript (só no projeto ATIVO).",
     inputSchema: {
       project_path: projectPath,
       sequence: sequenceRef,
@@ -359,7 +371,30 @@ server.registerTool(
       texts: z.record(z.string(), z.string()),
     },
   },
-  async (a) => run("set_mogrt_text", a)
+  async (a) => {
+    try {
+      const uxpRes = await hub.call("set_mogrt_text", a, 120000);
+      const pending = uxpRes.results.filter((r) => r.needs_fallback);
+      if (!pending.length) return ok({ ...uxpRes, via: "uxp" });
+      // Fallback ExtendScript: só para os campos que a UXP não conseguiu.
+      const texts = Object.fromEntries(pending.map((r) => [r.name, a.texts[r.name]]));
+      const info = await hub.call("get_project_info", { project_path: a.project_path }, 30000);
+      const seqName = a.sequence || info.active_sequence;
+      const es = await hub.call(
+        "mogrt_set_text",
+        { project_path: info.path, sequence: seqName, track: a.track, clip_index: a.clip_index, at_time: a.at_time, texts },
+        120000,
+        "cep"
+      );
+      const merged = uxpRes.results.map((r) => {
+        const e = r.needs_fallback ? es.results.find((x) => x.name === r.name) : null;
+        return e ? { ...e, via: "extendscript" } : { ...r, via: "uxp" };
+      });
+      return ok({ clip: uxpRes.clip, results: merged });
+    } catch (e) {
+      return fail(e);
+    }
+  }
 );
 
 server.registerTool(
@@ -461,6 +496,20 @@ if (DEBUG) {
       inputSchema: { code: z.string() },
     },
     async ({ code }) => run("debug_eval", { code }, 120000)
+  );
+  server.registerTool(
+    "debug_extendscript",
+    {
+      description: "[DEBUG] Avalia ExtendScript no fallback CEP (projeto ativo). Só existe com PPRO_BRIDGE_DEBUG=1.",
+      inputSchema: { code: z.string() },
+    },
+    async ({ code }) => {
+      try {
+        return ok(await hub.call("debug_eval", { code }, 120000, "cep"));
+      } catch (e) {
+        return fail(e);
+      }
+    }
   );
 }
 

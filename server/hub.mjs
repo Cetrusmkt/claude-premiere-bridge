@@ -9,6 +9,11 @@
 import { WebSocketServer, WebSocket } from "ws";
 import fs from "node:fs";
 
+const PANEL_MISSING =
+  "Painel 'Claude Bridge' não está conectado. No Premiere: Window > UXP Plugins > Claude Bridge (o painel precisa estar aberto).";
+const CEP_MISSING =
+  "Fallback ExtendScript (extensão CEP 'Claude Bridge ExtendScript') não está conectado. Ele inicia sozinho com o Premiere depois de instalado (ver README).";
+
 export const DEFAULT_PORT = Number(process.env.PPRO_BRIDGE_PORT || 47653);
 const HOST = "127.0.0.1";
 
@@ -20,6 +25,8 @@ export class Hub {
     this.mode = "starting"; // owner | relay | starting
     this.panel = null; // WebSocket do painel (modo owner)
     this.panelInfo = null;
+    this.cep = null; // WebSocket do fallback CEP/ExtendScript (modo owner)
+    this.cepInfo = null;
     this.relays = new Set();
     this.upstream = null; // WebSocket até a dona (modo relay)
     this.pending = new Map(); // id -> {resolve, reject, timer}
@@ -77,28 +84,39 @@ export class Hub {
           this.panelInfo = { ...msg, connectedAt: new Date().toISOString() };
           this.log(`hub: painel conectado (${msg.plugin || "?"} ${msg.pluginVersion || ""}, Premiere ${msg.hostVersion || "?"})`);
           this.#pushHandlers();
+        } else if (role === "cep") {
+          if (this.cep && this.cep !== ws) {
+            try { this.cep.close(1000, "replaced"); } catch {}
+          }
+          this.cep = ws;
+          this.cepInfo = { ...msg, connectedAt: new Date().toISOString() };
+          this.log(`hub: fallback CEP conectado (Premiere ${msg.hostVersion || "?"})`);
         } else if (role === "relay") {
           this.relays.add(ws);
-          ws.send(JSON.stringify({ type: "hello_ack", panel: !!this.panel, panelInfo: this.panelInfo }));
+          ws.send(JSON.stringify({ type: "hello_ack", panel: !!this.panel, panelInfo: this.panelInfo, cep: !!this.cep, cepInfo: this.cepInfo }));
         } else {
           ws.close(1008, "unknown role");
         }
         return;
       }
-      if (role === "panel") this.#fromPanel(msg);
+      if (role === "panel" || role === "cep") this.#fromPanel(msg);
       else if (role === "relay") this.#fromRelay(ws, msg);
     });
     ws.on("close", () => {
-      if (ws === this.panel) {
-        this.panel = null;
-        this.log("hub: painel desconectado");
+      if (ws === this.panel || ws === this.cep) {
+        const target = ws === this.panel ? "panel" : "cep";
+        if (target === "panel") this.panel = null;
+        else this.cep = null;
+        this.log(`hub: ${target === "panel" ? "painel" : "fallback CEP"} desconectado`);
         for (const [id, p] of this.pending) {
-          p.reject(new Error("painel do Premiere desconectou durante a operação"));
+          if (p.target !== target) continue;
+          p.reject(new Error(`${target === "panel" ? "painel do Premiere" : "fallback CEP"} desconectou durante a operação`));
           clearTimeout(p.timer);
           this.pending.delete(id);
         }
         for (const [id, f] of this.forwarded) {
-          f.ws.send(JSON.stringify({ type: "result", id: f.origId, ok: false, error: "painel desconectou" }));
+          if (f.target !== target) continue;
+          f.ws.send(JSON.stringify({ type: "result", id: f.origId, ok: false, error: "conexão com o Premiere caiu" }));
           this.forwarded.delete(id);
         }
       }
@@ -146,13 +164,15 @@ export class Hub {
 
   #fromRelay(ws, msg) {
     if (msg.type !== "call") return;
-    if (!this.panel) {
-      ws.send(JSON.stringify({ type: "result", id: msg.id, ok: false, error: "painel do Premiere não conectado" }));
+    const target = msg.target === "cep" ? "cep" : "panel";
+    const sock = target === "cep" ? this.cep : this.panel;
+    if (!sock) {
+      ws.send(JSON.stringify({ type: "result", id: msg.id, ok: false, error: target === "cep" ? CEP_MISSING : PANEL_MISSING }));
       return;
     }
     const id = `r${this.seq++}`;
-    this.forwarded.set(id, { ws, origId: msg.id });
-    this.panel.send(JSON.stringify({ type: "call", id, cmd: msg.cmd, args: msg.args }));
+    this.forwarded.set(id, { ws, origId: msg.id, target });
+    sock.send(JSON.stringify({ type: "call", id, cmd: msg.cmd, args: msg.args }));
   }
 
   async #ensureUpstream() {
@@ -205,24 +225,23 @@ export class Hub {
       port: this.port,
       panelConnected: this.mode === "owner" ? !!this.panel : !!this.upstreamInfo?.panel,
       panel: this.mode === "owner" ? this.panelInfo : this.upstreamInfo?.panelInfo || null,
+      cepConnected: this.mode === "owner" ? !!this.cep : !!this.upstreamInfo?.cep,
+      cep: this.mode === "owner" ? this.cepInfo : this.upstreamInfo?.cepInfo || null,
       relays: this.relays.size,
     };
   }
 
-  async call(cmd, args = {}, timeoutMs = 120000) {
-    let target;
+  /** Chama um comando no painel UXP (target "panel") ou no fallback ExtendScript (target "cep"). */
+  async call(cmd, args = {}, timeoutMs = 120000, target = "panel") {
+    let sock;
     if (this.mode === "relay") {
       await this.#ensureUpstream();
     }
     if (this.mode === "owner") {
-      if (!this.panel) {
-        throw new Error(
-          "Painel 'Claude Bridge' não está conectado. No Premiere: Window > UXP Plugins > Claude Bridge (o painel precisa estar aberto)."
-        );
-      }
-      target = this.panel;
+      sock = target === "cep" ? this.cep : this.panel;
+      if (!sock) throw new Error(target === "cep" ? CEP_MISSING : PANEL_MISSING);
     } else {
-      target = this.upstream;
+      sock = this.upstream;
     }
     const id = `c${process.pid}_${this.seq++}`;
     return new Promise((resolve, reject) => {
@@ -230,8 +249,8 @@ export class Hub {
         this.pending.delete(id);
         reject(new Error(`timeout (${Math.round(timeoutMs / 1000)} s) esperando o Premiere em '${cmd}'`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      target.send(JSON.stringify({ type: "call", id, cmd, args }));
+      this.pending.set(id, { resolve, reject, timer, target });
+      sock.send(JSON.stringify({ type: "call", id, cmd, args, target }));
     });
   }
 }
