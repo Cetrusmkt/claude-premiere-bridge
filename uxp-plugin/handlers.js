@@ -89,7 +89,13 @@ module.exports = function createHandlers(ctx) {
       return s;
     }
     const seqs = await project.getSequences();
-    const s = seqs.find((x) => x.name === ref || gstr(x.guid) === ref);
+    let s = seqs.find((x) => x.name === ref || gstr(x.guid) === ref);
+    if (!s) {
+      // tolera espaços/quebras de linha no fim do nome (ex.: "..._01\n")
+      const trimmed = seqs.filter((x) => String(x.name).trim() === String(ref).trim());
+      if (trimmed.length > 1) throw new Error(`mais de uma sequência chamada "${String(ref).trim()}"; use o GUID`);
+      s = trimmed[0];
+    }
     if (!s) throw new Error(`sequência não encontrada: ${ref} (existem: ${seqs.map((x) => x.name).join(", ")})`);
     return s;
   }
@@ -375,6 +381,17 @@ module.exports = function createHandlers(ctx) {
       ctx.log(`não consegui montar o botão 'Liberar projeto ativo': ${e}`, "err");
     }
   }
+  const BRIDGE_SEQ_KEY = "claudeBridge.sequences.v1";
+  const bridgeSeqs = () => { try { return JSON.parse(localStorage.getItem(BRIDGE_SEQ_KEY) || "[]"); } catch (e) { return []; } };
+  const isBridgeSequence = (guid) => bridgeSeqs().includes(guid);
+  function rememberBridgeSequence(guid) {
+    const l = bridgeSeqs(); if (!l.includes(guid)) l.push(guid);
+    try { localStorage.setItem(BRIDGE_SEQ_KEY, JSON.stringify(l.slice(-500))); } catch (e) {}
+  }
+  function forgetBridgeSequence(guid) {
+    try { localStorage.setItem(BRIDGE_SEQ_KEY, JSON.stringify(bridgeSeqs().filter((g) => g !== guid))); } catch (e) {}
+  }
+
   installPanelUI();
 
   // ---------------- comandos ----------------
@@ -524,6 +541,95 @@ module.exports = function createHandlers(ctx) {
         try { await p.openSequence(seq); } catch (e) {}
         const ok = await p.setActiveSequence(seq);
         return { ok, sequence: seq.name };
+      },
+    },
+
+    duplicate_sequence: {
+      // Clona a sequência (UXP Sequence.createCloneAction): mantém clipes, efeitos, efeitos de faixa,
+      // mixagem/submix e faixas de legenda. Opcionalmente renomeia a cópia.
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const src = await getSequence(p, a.sequence);
+        await requireWrite(p, `duplicar a sequência ${src.name.trim()}`);
+        const before = new Set((await p.getSequences()).map((s) => gstr(s.guid)));
+        tx(p, `duplicar sequência ${src.name.trim()}`, () => [src.createCloneAction()]);
+        let created = [];
+        for (let i = 0; i < 20 && !created.length; i++) {
+          created = (await p.getSequences()).filter((s) => !before.has(gstr(s.guid)));
+          if (!created.length) await new Promise((r) => setTimeout(r, 250));
+        }
+        if (created.length !== 1) throw new Error(`clone aplicado, mas não identifiquei a cópia (${created.length} sequências novas)`);
+        const copy = created[0];
+        if (a.new_name) {
+          const item = await copy.getProjectItem();
+          tx(p, `renomear sequência para ${a.new_name}`, () => [item.createSetNameAction(a.new_name)]);
+        }
+        rememberBridgeSequence(gstr(copy.guid));
+        return { source: src.name, source_guid: gstr(src.guid), name: copy.name, guid: gstr(copy.guid) };
+      },
+    },
+
+    rename_sequence: {
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        if (!a.new_name) throw new Error("informe new_name");
+        await requireWrite(p, `renomear a sequência ${seq.name.trim()} para ${a.new_name}`);
+        const old = seq.name;
+        const item = await seq.getProjectItem();
+        tx(p, `renomear sequência para ${a.new_name}`, () => [item.createSetNameAction(a.new_name)]);
+        return { old_name: old, name: (await getSequence(p, gstr(seq.guid))).name, guid: gstr(seq.guid) };
+      },
+    },
+
+    delete_sequence: {
+      // Apagar só sem pergunta se a sequência foi criada pela ponte (duplicate_sequence); senão pede confirmação.
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        await requireWrite(p, `apagar a sequência ${seq.name.trim()}`);
+        const guid = gstr(seq.guid);
+        if (!isBridgeSequence(guid)) {
+          const r = await confirmDialog("O Claude quer APAGAR uma sequência", `${seq.name.trim()}\nem ${p.path}\n\nEsta sequência não foi criada pela ponte. Apagar?`);
+          if (r !== "allow") throw new Error(r === "timeout" ? "sem resposta do usuário para apagar a sequência" : "usuário negou apagar a sequência");
+        }
+        const name = seq.name;
+        const ok = await p.deleteSequence(seq);
+        const still = (await p.getSequences()).some((s) => gstr(s.guid) === guid);
+        if (still) throw new Error(`o Premiere não apagou a sequência ${name.trim()} (retorno: ${ok})`);
+        forgetBridgeSequence(guid);
+        return { deleted: true, name, guid };
+      },
+    },
+
+    list_caption_tracks: {
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const n = await seq.getCaptionTrackCount();
+        const out = [];
+        for (let i = 0; i < n; i++) {
+          const t = await seq.getCaptionTrack(i);
+          let items = null;
+          try { items = (await t.getTrackItems(1, false)).length; } catch (e) {}
+          out.push({ index: i + 1, name: t.name, enabled: !(await t.isMuted()), items });
+        }
+        return { sequence: seq.name, caption_tracks: out };
+      },
+    },
+
+    set_caption_track_enabled: {
+      // Liga/desliga uma faixa de legenda (equivale ao olho/"mute" da faixa). A API não apaga faixas de legenda.
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const n = await seq.getCaptionTrackCount();
+        const idx = Number(a.track || 1);
+        if (!(idx >= 1 && idx <= n)) throw new Error(`faixa de legenda ${idx} não existe (a sequência tem ${n})`);
+        await requireWrite(p, `${a.enabled ? "ligar" : "desligar"} a faixa de legenda ${idx} em ${seq.name.trim()}`);
+        const t = await seq.getCaptionTrack(idx - 1);
+        await t.setMute(!a.enabled);
+        return { sequence: seq.name, track: idx, name: t.name, enabled: !(await t.isMuted()) };
       },
     },
 

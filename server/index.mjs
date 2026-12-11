@@ -269,6 +269,63 @@ server.registerTool(
 );
 
 server.registerTool(
+  "duplicate_sequence",
+  {
+    description:
+      "Duplica uma sequência (clone do Premiere: clipes, efeitos, efeitos de faixa, mixagem/submix e faixas de legenda) e, se pedido, renomeia a cópia. Devolve nome e GUID da cópia.",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: z.string().describe("Nome ou GUID da sequência de origem (espaços/quebra de linha no fim do nome são tolerados)"),
+      new_name: z.string().optional().describe("Nome da cópia (padrão do Premiere: '<nome> Copy')"),
+    },
+  },
+  async (a) => run("duplicate_sequence", a, 180000)
+);
+
+server.registerTool(
+  "rename_sequence",
+  {
+    description: "Renomeia uma sequência.",
+    inputSchema: { project_path: projectPath, sequence: z.string().describe("Nome ou GUID"), new_name: z.string() },
+  },
+  async (a) => run("rename_sequence", a, 120000)
+);
+
+server.registerTool(
+  "delete_sequence",
+  {
+    description:
+      "Apaga uma sequência do projeto. Sequências criadas pela ponte (duplicate_sequence) são apagadas direto; as demais pedem confirmação ao usuário no Premiere.",
+    inputSchema: { project_path: projectPath, sequence: z.string().describe("Nome ou GUID") },
+  },
+  async (a) => run("delete_sequence", a, 120000)
+);
+
+server.registerTool(
+  "list_caption_tracks",
+  {
+    description: "Lista as faixas de legenda da sequência (índice a partir de 1, nome, ligada/desligada, nº de itens).",
+    inputSchema: { project_path: projectPath, sequence: sequenceRef },
+  },
+  async (a) => run("list_caption_tracks", a, 60000)
+);
+
+server.registerTool(
+  "set_caption_track_enabled",
+  {
+    description:
+      "Liga ou desliga uma faixa de legenda (olho da faixa). A API do Premiere não permite apagar faixas de legenda.",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: sequenceRef,
+      track: z.number().int().min(1).default(1).describe("Faixa de legenda, a partir de 1"),
+      enabled: z.boolean(),
+    },
+  },
+  async (a) => run("set_caption_track_enabled", a, 60000)
+);
+
+server.registerTool(
   "get_sequence_info",
   {
     description: "Conteúdo da sequência: faixas e clipes (nome, início/fim na timeline, in/out na mídia, caminho da mídia).",

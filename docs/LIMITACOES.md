@@ -44,6 +44,10 @@ renderiza o texto do `project.aegraphic`, não o do `definition.json`.
 - **Caixa de confirmação dentro do painel não aparecia** (26.5.3): mostrar um elemento escondido com
   `style.display = "block"` não chegou à tela do usuário, e o pedido expirava como "negado". A confirmação
   agora usa um diálogo modal UXP (`<dialog>.uxpShowModal`), e o painel ganhou o botão *Liberar projeto ativo*.
+- **Faixas de legenda**: a UXP lista, renomeia e liga/desliga (`CaptionTrack.setMute`), mas não cria nem
+  apaga faixas de legenda (o ExtendScript também não).
+- **Nome de sequência com quebra de linha no fim** (ex.: `..._01\n`): a busca por nome tolera espaços e
+  quebras no fim; se houver ambiguidade, use o GUID.
 - **Sequência vertical**: não há preset 2160x3840 da Adobe; o repositório traz um `.sqpreset` derivado do UHD 23,976.
 
 ## Não implementado no MVP (possível via UXP, documentado)

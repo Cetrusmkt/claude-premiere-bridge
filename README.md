@@ -105,6 +105,8 @@ Depois reinicie o Premiere. `ZXPSignCmd` 4.1.3 (macOS, x86_64 via Rosetta) veio 
 | `import_media` | Arquivos e pastas; pasta vira bin, subpasta vira sub-bin; `bin` força destino (`A/B`) | UXP (+ Node lista as pastas) |
 | `create_sequence` | `9:16` (2160x3840) ou `16:9` (3840x2160) a 23,976, ou qualquer `.sqpreset` | UXP |
 | `set_active_sequence`, `get_sequence_info` | Ativar; ler faixas e clipes (início/fim, in/out, mídia) | UXP |
+| `duplicate_sequence`, `rename_sequence`, `delete_sequence` | Clonar (clipes, efeitos, efeitos de faixa, submix, legendas) e renomear; apagar (sem perguntar só as criadas pela ponte) | UXP (`createCloneAction`, `createSetNameAction`, `deleteSequence`) |
+| `list_caption_tracks`, `set_caption_track_enabled` | Listar faixas de legenda; ligar/desligar (a API não apaga faixa de legenda) | UXP |
 | `place_clips` | Lista ordenada com in/out em segundos da mídia, faixa V/A, butt-join automático | UXP |
 | `set_clip_transform` | Escala (%) e posição (pixels) de um clipe; keyframes opcionais | UXP |
 | `import_mogrt` | Insere `.mogrt` na faixa/tempo; ajusta duração; devolve os Graphic Parameters | UXP |
