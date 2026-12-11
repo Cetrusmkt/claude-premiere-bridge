@@ -5,7 +5,7 @@
 // Convenções:
 // - Tempos de entrada em segundos; convertidos para ticks alinhados ao quadro da sequência.
 // - Faixas numeradas como no Premiere (V1 = 1); a API UXP usa índice 0.
-// - Toda escrita chama ctx.requireWrite(project, descrição) antes de mexer no projeto.
+// - Toda escrita chama requireWrite(project, descrição) antes de mexer no projeto (diálogo modal de confirmação).
 
 module.exports = function createHandlers(ctx) {
   const { ppro, uxp } = ctx;
@@ -275,6 +275,108 @@ module.exports = function createHandlers(ctx) {
   const dbToLevel = (db) => Math.pow(10, (Number(db) - 15) / 20);
   const levelToDb = (v) => 20 * Math.log10(Number(v)) + 15;
 
+  // ---------------- permissões (confirmação do usuário) ----------------
+  // A caixa de confirmação dentro do painel (main.js askUser) não aparecia para o usuário no Premiere 26.5
+  // (o painel não redesenhava). Agora: (1) um diálogo modal UXP (uxpShowModal), que aparece por cima do
+  // Premiere mesmo com o painel escondido; (2) o botão "Liberar projeto ativo" no painel, para o usuário
+  // liberar a escrita sem depender de pedido. Sem resposta em CONFIRM_MS, o pedido falha sem travar a fila.
+  const CONFIRM_MS = 90000; // abaixo do timeout do hub (120 s)
+
+  async function confirmDialog(title, message) {
+    let dlg;
+    try {
+      dlg = document.createElement("dialog");
+      const form = document.createElement("form");
+      form.setAttribute("method", "dialog");
+      form.style.width = "460px";
+      const h = document.createElement("h2");
+      h.textContent = title;
+      const p = document.createElement("p");
+      p.textContent = message;
+      p.style.whiteSpace = "pre-wrap";
+      const foot = document.createElement("footer");
+      foot.style.display = "flex";
+      foot.style.justifyContent = "flex-end";
+      const deny = document.createElement("button");
+      deny.textContent = "Negar";
+      deny.setAttribute("uxp-variant", "secondary");
+      const allow = document.createElement("button");
+      allow.textContent = "Permitir";
+      allow.setAttribute("uxp-variant", "cta");
+      foot.appendChild(deny);
+      foot.appendChild(allow);
+      form.appendChild(h);
+      form.appendChild(p);
+      form.appendChild(foot);
+      dlg.appendChild(form);
+      document.body.appendChild(dlg);
+      deny.addEventListener("click", (e) => { e.preventDefault(); dlg.close("deny"); });
+      allow.addEventListener("click", (e) => { e.preventDefault(); dlg.close("allow"); });
+      const timer = setTimeout(() => { try { dlg.close("timeout"); } catch (e) {} }, CONFIRM_MS);
+      ctx.log(`pedindo confirmação (diálogo): ${message.split("\n")[0]}`, "err");
+      let r;
+      try {
+        r = await dlg.uxpShowModal({ title: "Claude Bridge", resize: "none", size: { width: 500, height: 280 } });
+      } finally {
+        clearTimeout(timer);
+        try { dlg.remove(); } catch (e) {}
+      }
+      return r === "allow" ? "allow" : r === "timeout" ? "timeout" : "deny";
+    } catch (e) {
+      // Sem diálogo modal: cai na caixa do painel, com o mesmo limite de tempo.
+      try { if (dlg) dlg.remove(); } catch (e2) {}
+      ctx.log(`diálogo modal indisponível (${e}); usando a caixa do painel`, "err");
+      const ok = await ctx.askUser(`${title}\n\n${message}`, CONFIRM_MS);
+      return ok ? "allow" : "timeout";
+    }
+  }
+
+  const HOW_TO_GRANT = "o usuário pode liberar pelo painel Claude Bridge (botão 'Liberar projeto ativo', com o projeto ativo) e você tenta de novo";
+
+  async function requireWrite(project, action) {
+    const path = project && project.path;
+    if (!path) throw new Error("não consegui identificar o caminho do projeto alvo");
+    if (ctx.isGranted(path)) return true;
+    const r = await confirmDialog(
+      "O Claude quer ALTERAR um projeto",
+      `${path}\n\nAção: ${action}\n\nPermitir alterações neste projeto (até revogar no painel)?`
+    );
+    if (r === "allow") {
+      ctx.grant(path, "confirmado no diálogo");
+      return true;
+    }
+    if (r === "timeout") throw new Error(`sem resposta do usuário em ${CONFIRM_MS / 1000} s para liberar a escrita em ${path}; ${HOW_TO_GRANT}`);
+    throw new Error(`usuário negou a escrita em ${path}`);
+  }
+
+  // Botão "Liberar projeto ativo" no painel (injetado aqui para valer também no hot reload, sem reinstalar).
+  function installPanelUI() {
+    try {
+      const grantsEl = document.getElementById("grants");
+      if (!grantsEl) return;
+      const old = document.getElementById("cbGrantActive");
+      if (old) old.remove();
+      const btn = document.createElement("button");
+      btn.id = "cbGrantActive";
+      btn.textContent = "Liberar projeto ativo";
+      btn.style.marginTop = "6px";
+      btn.addEventListener("click", async () => {
+        try {
+          const p = await ppro.Project.getActiveProject();
+          if (!p || !p.path) { ctx.log("nenhum projeto ativo para liberar", "err"); return; }
+          if (ctx.isGranted(p.path)) { ctx.log(`já liberado: ${p.path}`); return; }
+          ctx.grant(p.path, "liberado no painel (projeto ativo)");
+        } catch (e) {
+          ctx.log(`falha ao liberar o projeto ativo: ${e}`, "err");
+        }
+      });
+      grantsEl.parentNode.appendChild(btn);
+    } catch (e) {
+      ctx.log(`não consegui montar o botão 'Liberar projeto ativo': ${e}`, "err");
+    }
+  }
+  installPanelUI();
+
   // ---------------- comandos ----------------
   return {
     ping: {
@@ -326,8 +428,9 @@ module.exports = function createHandlers(ctx) {
         const already = (await openProjects()).find((x) => String(x.path).toLowerCase() === a.path.toLowerCase());
         if (already) return { name: already.name, path: already.path, already_open: true, write_granted: ctx.isGranted(already.path) };
         if (!ctx.isGranted(a.path)) {
-          const okUser = await ctx.askUser(`O Claude quer ABRIR o projeto:\n${a.path}\n\nPermitir? (abrir não libera escrita)`);
-          if (!okUser) throw new Error("usuário negou abrir o projeto");
+          const r = await confirmDialog("O Claude quer ABRIR um projeto", `${a.path}\n\nPermitir? (abrir não libera escrita)`);
+          if (r === "timeout") throw new Error(`sem resposta do usuário em ${CONFIRM_MS / 1000} s para abrir ${a.path}; peça ao usuário para abrir o projeto no Premiere ou tente de novo`);
+          if (r !== "allow") throw new Error("usuário negou abrir o projeto");
         }
         let opts;
         try {
@@ -383,7 +486,7 @@ module.exports = function createHandlers(ctx) {
     import_media: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, "importar mídia");
+        await requireWrite(p, "importar mídia");
         const results = [];
         for (const g of a.groups || []) {
           const bin = await findBin(p, g.bin, true);
@@ -397,7 +500,7 @@ module.exports = function createHandlers(ctx) {
     create_sequence: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, `criar sequência ${a.name}`);
+        await requireWrite(p, `criar sequência ${a.name}`);
         const seq = await p.createSequenceWithPresetPath(a.name, a.preset_path);
         if (!seq) throw new Error("createSequenceWithPresetPath não devolveu sequência");
         if (a.bin) {
@@ -450,7 +553,7 @@ module.exports = function createHandlers(ctx) {
     place_clips: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, `montar ${a.clips.length} clipe(s) na timeline`);
+        await requireWrite(p, `montar ${a.clips.length} clipe(s) na timeline`);
         const seq = await getSequence(p, a.sequence);
         const tpf = await frameTicks(seq);
         const editor = ppro.SequenceEditor.getEditor(seq);
@@ -518,7 +621,7 @@ module.exports = function createHandlers(ctx) {
     set_clip_transform: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, "ajustar transformação (Motion) de clipe");
+        await requireWrite(p, "ajustar transformação (Motion) de clipe");
         const seq = await getSequence(p, a.sequence);
         const it = await pickClip(seq, "video", a);
         const frame = await seq.getFrameSize();
@@ -583,7 +686,7 @@ module.exports = function createHandlers(ctx) {
     import_mogrt: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, `inserir MOGRT ${a.mogrt_path.split("/").pop()}`);
+        await requireWrite(p, `inserir MOGRT ${a.mogrt_path.split("/").pop()}`);
         const seq = await getSequence(p, a.sequence);
         const tpf = await frameTicks(seq);
         const editor = ppro.SequenceEditor.getEditor(seq);
@@ -627,7 +730,7 @@ module.exports = function createHandlers(ctx) {
     set_mogrt_text: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, "trocar texto de MOGRT");
+        await requireWrite(p, "trocar texto de MOGRT");
         const seq = await getSequence(p, a.sequence);
         const it = await pickClip(seq, "video", a);
         const comps = await components(await it.getComponentChain());
@@ -667,7 +770,7 @@ module.exports = function createHandlers(ctx) {
     set_audio_level: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, "ajustar nível de áudio");
+        await requireWrite(p, "ajustar nível de áudio");
         const seq = await getSequence(p, a.sequence);
         let targets;
         if (a.clip_index !== undefined || a.at_time !== undefined) targets = [await pickClip(seq, "audio", a)];
@@ -708,7 +811,7 @@ module.exports = function createHandlers(ctx) {
     add_marker: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, "adicionar marcador");
+        await requireWrite(p, "adicionar marcador");
         const seq = await getSequence(p, a.sequence);
         const tpf = await frameTicks(seq);
         const markers = await ppro.Markers.getMarkers(seq);
@@ -740,7 +843,7 @@ module.exports = function createHandlers(ctx) {
     save_project: {
       run: async (a) => {
         const p = await getProject(a.project_path);
-        await ctx.requireWrite(p, "salvar projeto");
+        await requireWrite(p, "salvar projeto");
         const ok = await p.save();
         return { saved: ok, path: p.path };
       },

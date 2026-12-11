@@ -11,7 +11,7 @@ const uxp = require("uxp");
 
 const PORT = 47653;
 const URLS = [`ws://127.0.0.1:${PORT}`, `ws://localhost:${PORT}`];
-const PLUGIN_VERSION = "0.1.1";
+const PLUGIN_VERSION = "0.1.2";
 const GRANTS_KEY = "claudeBridge.grants.v1";
 
 const $ = (id) => document.getElementById(id);

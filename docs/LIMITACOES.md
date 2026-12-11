@@ -41,6 +41,9 @@ renderiza o texto do `project.aegraphic`, não o do `definition.json`.
   (pode ficar encaixado numa aba qualquer) para a ponte funcionar.
 - **Mudança no `manifest.json`** exige reinstalar o `.ccx` e reabrir o painel (às vezes reiniciar o
   Premiere). Mudanças em `handlers.js` não: o servidor reenvia o arquivo.
+- **Caixa de confirmação dentro do painel não aparecia** (26.5.3): mostrar um elemento escondido com
+  `style.display = "block"` não chegou à tela do usuário, e o pedido expirava como "negado". A confirmação
+  agora usa um diálogo modal UXP (`<dialog>.uxpShowModal`), e o painel ganhou o botão *Liberar projeto ativo*.
 - **Sequência vertical**: não há preset 2160x3840 da Adobe; o repositório traz um `.sqpreset` derivado do UHD 23,976.
 
 ## Não implementado no MVP (possível via UXP, documentado)

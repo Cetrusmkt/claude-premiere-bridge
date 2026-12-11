@@ -57,7 +57,7 @@ Opção B, desenvolvimento pelo UXP Developer Tool (UDT):
    (Para mudanças só em `handlers.js` basta a ferramenta `reload_panel_handlers`.)
 
 O painel mostra a bolinha verde quando conectado, a lista de projetos liberados para escrita (com botão
-*revogar*) e um log. Se ficar vermelho, veja o log do UXP em
+*revogar*), o botão *Liberar projeto ativo* e um log. Se ficar vermelho, veja o log do UXP em
 `~/Library/Logs/Adobe/Adobe Premiere Pro 2026/UXPLogs_*.log`.
 
 ### 3. Fallback ExtendScript (extensão CEP assinada)
@@ -80,8 +80,11 @@ Depois reinicie o Premiere. `ZXPSignCmd` 4.1.3 (macOS, x86_64 via Rosetta) veio 
 ## Segurança e convivência com o trabalho do editor
 
 - **Trava de escrita.** Toda ferramenta que altera um projeto checa se ele está liberado. Projetos criados por
-  `create_project` nascem liberados. Qualquer outro projeto faz o painel mostrar **Permitir / Negar**
-  (expira em 3 min = negado). A liberação fica salva no painel até alguém clicar em *revogar*.
+  `create_project` nascem liberados. Qualquer outro projeto abre um **diálogo modal Permitir / Negar** por
+  cima do Premiere (sem resposta em 90 s, o comando falha e nada é alterado). O usuário também pode liberar
+  direto no painel: deixe o projeto ativo e clique em **Liberar projeto ativo**. A liberação fica salva no
+  painel até alguém clicar em *revogar*. A liberação é por caminho do arquivo: uma cópia de um `.prproj`
+  liberado é outro projeto e precisa ser liberada de novo.
 - **Projeto alvo explícito.** As ferramentas aceitam `project_path`; com ele a ponte opera naquele projeto
   mesmo que o editor esteja com outro projeto em foco (UXP). Sem ele, usa o projeto ativo.
 - **ExtendScript só no projeto ativo.** O fallback CEP confere se `app.project.path` é o projeto alvo e
