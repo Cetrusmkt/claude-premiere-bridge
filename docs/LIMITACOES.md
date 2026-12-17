@@ -114,3 +114,14 @@ não abrir a cópia, ela é apagada. Projetos de terceiros continuam pedindo *Pe
 Transições (`VideoClipTrackItem.createAddVideoTransitionAction` + `TransitionFactory`), dividir clipe (não há
 "razor"; daria para clonar com `createCloneTrackItemAction` e aparar), trocar clipe de faixa, exportação de vídeo
 (`EncoderManager`), velocidade (não exposta para escrita), efeitos de áudio (`AudioFilterFactory`).
+
+## "The script object is no longer valid" (Premiere 26.5, UXP)
+
+Depois de uma transação, o Premiere às vezes invalida objetos (projeto, sequência, clipe, parâmetro) que o comando
+ainda vai usar. A ponte relê os objetos e repete a montagem da transação (`retryStale`, `txFresh`), e repete o comando
+inteiro quando nada foi aplicado. Mesmo assim, comandos de várias transações podem falhar no meio:
+em 17/12 o `test/clip_fx.mjs` passou em 8 de 13 rodadas, e o `test/e2e.mjs` passou 39/39 duas vezes.
+O erro fica mais frequente depois de muitos ciclos de abrir/fechar projeto; reiniciar o Premiere ajuda.
+
+**Para quem chama:** `copy_clip_effects` com `reuse: true` (padrão) é idempotente. Se ele voltar com
+`no longer valid`, chame de novo. Conferir o resultado com `inspect_clip`.

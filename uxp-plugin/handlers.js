@@ -1235,15 +1235,24 @@ module.exports = function createHandlers(ctx) {
           const row = { clip: null, effects: [] };
           try {
             let d = await retryStale(dstRead);
-            row.clip = await d.it.getName();
+            row.clip = await retryStale(async () => (await dstRead()).it.getName());
             for (const fx of src.effects) {
               const fr = { effect: fx.displayName, added: false, set: 0, keyframed: 0, errors: [] };
               let comp = a.reuse !== false ? d.comps.filter((c) => c.matchName === fx.matchName).pop() : null;
               if (!comp) {
                 if (INTRINSIC.includes(fx.matchName)) { fr.errors.push("o destino não tem esse componente fixo"); row.effects.push(fr); continue; }
-                const created = await ppro.VideoFilterFactory.createComponent(fx.matchName);
-                const chain = await d.it.getComponentChain();
-                tx(p, `efeito ${fx.displayName}`, () => [chain.createAppendComponentAction(created)]);
+                // Relê o clipe a cada tentativa: transações anteriores (outro destino, outro efeito) invalidam os objetos.
+                for (let attempt = 1; ; attempt++) {
+                  try {
+                    const dd = await retryStale(dstRead);
+                    const created = await ppro.VideoFilterFactory.createComponent(fx.matchName);
+                    const chain = await dd.it.getComponentChain();
+                    tx(p, `efeito ${fx.displayName}`, () => [chain.createAppendComponentAction(created)]);
+                    break;
+                  } catch (e) {
+                    if (!isStale(e) || attempt >= 8) throw e;
+                  }
+                }
                 fr.added = true;
                 d = await retryStale(dstRead);
                 comp = d.comps.filter((c) => c.matchName === fx.matchName).pop();

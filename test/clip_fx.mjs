@@ -68,6 +68,9 @@ try {
   check("origem com Opacity 191.25 / Softness 15", src.p && src.p.Opacity.v === 191.25 && src.p.Softness.v === 15, src.p);
 
   // keyframes em Distance na origem (para testar a cópia de keyframes)
+  // Montagem do teste (não é o produto): repete se o Premiere invalidar os objetos entre as duas transações.
+  for (let attempt = 1; ; attempt++) {
+    try {
   await call("debug_eval", {
     code: `const p = await h.getProject(${JSON.stringify(PROJECT)}); const seq = await h.getSequence(p, "SEQ");
       const it = (await h.trackItems(seq, "video", 2))[0]; const inS = h.ticksToSec(await it.getInPoint());
@@ -79,6 +82,12 @@ try {
       h.tx(p, "kf", () => { const a = d2.createKeyframe(5); a.position = h.tt(inS + 0.2); const b = d2.createKeyframe(20); b.position = h.tt(inS + 1.0); return [d2.createAddKeyframeAction(a), d2.createAddKeyframeAction(b)]; });
       return true;`,
   });
+      break;
+    } catch (e) {
+      if (!/no longer valid/i.test(String(e.message)) || attempt >= 5) throw e;
+      console.log(`  (montagem: objeto inválido, tentativa ${attempt + 1})`);
+    }
+  }
 
   // 3) copy_clip_effects: V2 → os dois clipes da V1
   const cp = await call("copy_clip_effects", { ...S, from: { track: 2, clip_index: 0 }, to: [{ track: 1, clip_index: 0 }, { track: 1, clip_index: 1 }], effects: ["Drop Shadow"] });
