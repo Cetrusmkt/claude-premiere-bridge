@@ -1253,12 +1253,20 @@ module.exports = function createHandlers(ctx) {
               const dstIn = d.inSec;
               // 2a) liga/desliga o modo keyframe conforme a origem (transação própria: os parâmetros mudam de estado)
               const fresh = async () => (await retryStale(dstRead)).comps.find((c) => c.index === compIndex);
+              // Monta e aplica a transação com o componente relido; se um parâmetro ficar inválido durante a montagem,
+              // a transação é abortada antes de aplicar qualquer coisa e repetida com objetos novos.
+              const txFresh = async (undo, build) => {
+                for (let attempt = 1; ; attempt++) {
+                  comp = await fresh();
+                  try { return tx(p, undo, build); } catch (e) { if (!isStale(e) || attempt >= 8) throw e; }
+                }
+              };
               comp = await fresh();
               const isTV = (sp) => {
                 const dp = comp.params.find((x) => x.index === sp.index);
                 try { return !!(dp && dp.param.isTimeVarying()); } catch (e) { return false; }
               };
-              if (fx.params.some((sp) => !sp.skip && (sp.keyframes || isTV(sp)))) tx(p, `${fx.displayName}: modo keyframe`, () => {
+              if (fx.params.some((sp) => !sp.skip && (sp.keyframes || isTV(sp)))) await txFresh(`${fx.displayName}: modo keyframe`, () => {
                 const acts = [];
                 for (const sp of fx.params) {
                   if (sp.skip) continue;
@@ -1276,8 +1284,10 @@ module.exports = function createHandlers(ctx) {
               // 2b) valores / keyframes
               comp = await fresh();
               if (!fx.params.some((sp) => !sp.skip)) { row.effects.push(fr); continue; }
-              tx(p, `${fx.displayName}: valores`, () => {
+              await txFresh(`${fx.displayName}: valores`, () => {
                 const acts = [];
+                fr.set = 0; fr.keyframed = 0;
+                fr.errors = fr.errors.filter((m) => !/no longer valid/i.test(m));
                 for (const sp of fx.params) {
                   if (sp.skip) continue;
                   const dp = comp.params.find((x) => x.index === sp.index);
@@ -1295,6 +1305,7 @@ module.exports = function createHandlers(ctx) {
                       fr.set++;
                     }
                   } catch (e) {
+                    if (isStale(e)) throw e; // aborta e repete a transação inteira com objetos novos
                     fr.errors.push(`${sp.name}: ${e && e.message ? e.message : e}`);
                   }
                 }
