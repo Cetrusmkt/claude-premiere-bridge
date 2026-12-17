@@ -13,6 +13,11 @@ import { Hub } from "./hub.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HANDLERS = path.join(ROOT, "uxp-plugin", "handlers.js");
 const PRESETS = path.join(ROOT, "presets");
+const CAPTION_JSX = path.join(ROOT, "server", "jsx", "caption_from_srt.jsx");
+const REMOVE_JSX = path.join(ROOT, "server", "jsx", "remove_clips.jsx");
+// Pastas de onde create_project_from_template aceita templates. PPRO_BRIDGE_TEMPLATE_DIRS (separadas por ':')
+// substitui a lista do arquivo templates.allowlist.json.
+const TEMPLATE_ALLOWLIST_FILE = path.join(ROOT, "templates.allowlist.json");
 const DEBUG = process.env.PPRO_BRIDGE_DEBUG === "1";
 const LOG_FILE = process.env.PPRO_BRIDGE_LOG || path.join(ROOT, "bridge.log");
 
@@ -84,6 +89,42 @@ function expandImport(items, recursive) {
   return { groups: [...groups].map(([bin, files]) => ({ bin, files })), skipped };
 }
 
+function templateDirs() {
+  let dirs = [];
+  if (process.env.PPRO_BRIDGE_TEMPLATE_DIRS) dirs = process.env.PPRO_BRIDGE_TEMPLATE_DIRS.split(path.delimiter);
+  else {
+    try { dirs = JSON.parse(fs.readFileSync(TEMPLATE_ALLOWLIST_FILE, "utf8")).dirs || []; } catch {}
+  }
+  return dirs.filter(Boolean).map((d) => path.resolve(d));
+}
+
+const inside = (child, dir) => {
+  const rel = path.relative(dir, child);
+  return rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+};
+
+/** Valida template (dentro da allowlist, existe) e destino (novo, fora da allowlist) e devolve os caminhos reais. */
+function checkTemplateCopy(templatePath, dest) {
+  assertAbs(templatePath, "template_path");
+  assertAbs(dest, "path");
+  if (!templatePath.toLowerCase().endsWith(".prproj")) throw new Error("template_path deve ser um .prproj");
+  if (!dest.toLowerCase().endsWith(".prproj")) throw new Error("path deve terminar em .prproj");
+  const dirs = templateDirs();
+  if (!dirs.length) throw new Error(`nenhuma pasta de templates liberada (edite ${TEMPLATE_ALLOWLIST_FILE} ou defina PPRO_BRIDGE_TEMPLATE_DIRS)`);
+  if (!fs.existsSync(templatePath)) throw new Error(`template não existe: ${templatePath}`);
+  const realTpl = fs.realpathSync(templatePath);
+  const realDirs = dirs.filter((d) => fs.existsSync(d)).map((d) => fs.realpathSync(d));
+  if (!realDirs.some((d) => inside(realTpl, d))) {
+    throw new Error(`template fora das pastas liberadas (${dirs.join(", ")}): ${templatePath}`);
+  }
+  if (fs.existsSync(dest)) throw new Error(`já existe: ${dest} (a cópia precisa ser um arquivo NOVO)`);
+  const destDir = path.dirname(dest);
+  fs.mkdirSync(destDir, { recursive: true });
+  const realDest = path.join(fs.realpathSync(destDir), path.basename(dest));
+  if (realDirs.some((d) => inside(realDest, d) || realDest === d)) throw new Error("o destino não pode ficar dentro de uma pasta de templates");
+  return { realTpl, dest };
+}
+
 // ---------- schemas reutilizáveis ----------
 const projectPath = z
   .string()
@@ -105,7 +146,7 @@ const server = new McpServer(
   {
     instructions:
       "Controla o Adobe Premiere Pro local via painel UXP 'Claude Bridge'. Regras: (1) operações de escrita só " +
-      "acontecem em projetos liberados; projetos criados por create_project já nascem liberados, os demais pedem " +
+      "acontecem em projetos liberados; projetos criados por create_project ou create_project_from_template já nascem liberados, os demais pedem " +
       "confirmação no painel do Premiere (o usuário clica Permitir). Nunca tente contornar isso. (2) Tempos em " +
       "segundos (float). Faixas numeradas como no Premiere (V1=1, A1=1). (3) Para conferir o resultado visualmente use export_frame.",
   }
@@ -166,6 +207,39 @@ server.registerTool(
       fs.mkdirSync(path.dirname(p), { recursive: true });
       return ok(await hub.call("create_project", { path: p }, 120000));
     } catch (e) {
+      return fail(e);
+    }
+  }
+);
+
+server.registerTool(
+  "create_project_from_template",
+  {
+    description:
+      "Copia um .prproj de template (de uma pasta liberada na allowlist do servidor, ex.: _TEMPLATES/) para um caminho NOVO e abre a cópia. " +
+      "A cópia é um arquivo criado pela ponte: já nasce liberada para escrita (sem clique), como em create_project. " +
+      "Mantém sequências, trilhas nomeadas, submix/FX de trilha, estilos e bins do template. O destino não pode existir.",
+    inputSchema: {
+      template_path: z.string().describe("Caminho absoluto do .prproj de template (dentro de uma pasta da allowlist)"),
+      path: z.string().describe("Caminho absoluto do novo .prproj (não pode existir)"),
+    },
+  },
+  async ({ template_path, path: dest }) => {
+    let copied = false;
+    try {
+      const { realTpl } = checkTemplateCopy(template_path, dest);
+      fs.copyFileSync(realTpl, dest, fs.constants.COPYFILE_EXCL);
+      copied = true;
+      const res = await hub.call("open_template_copy", { path: dest, template: template_path }, 300000);
+      return ok(res);
+    } catch (e) {
+      // Se a cópia foi feita mas o Premiere não abriu, apaga a cópia (arquivo que a própria ponte acabou de criar).
+      if (copied) {
+        try {
+          const info = await hub.call("list_projects", {}, 10000);
+          if (!info.some((p) => String(p.path).toLowerCase() === dest.toLowerCase())) fs.unlinkSync(dest);
+        } catch {}
+      }
       return fail(e);
     }
   }
@@ -338,7 +412,8 @@ server.registerTool(
   "place_clips",
   {
     description:
-      "Monta clipes na timeline em overwrite. Cada clipe usa in/out em segundos da mídia (0 = início do arquivo). Sem 'start', o clipe encosta no fim do anterior (butt-join) a partir de start_at.",
+      "Monta clipes na timeline em overwrite. Cada clipe usa in/out em segundos desde o início do ARQUIVO (0 = 1º quadro), " +
+      "nunca timecode absoluto: com mídia de TC 19:09:14:00, o 1º quadro é in=0. Sem 'start', o clipe encosta no fim do anterior (butt-join) a partir de start_at.",
     inputSchema: {
       project_path: projectPath,
       sequence: sequenceRef,
@@ -366,19 +441,203 @@ server.registerTool(
   "set_clip_transform",
   {
     description:
-      "Ajusta Motion de um clipe de vídeo: escala (%) e posição (pixels da sequência, [x,y]; centro = metade do quadro). Use para punch-in. Opcional: keyframes [{time (s timeline), scale?, position?}].",
+      "Ajusta Motion de um clipe de vídeo: escala (%), posição (pixels da sequência, [x,y]; centro = metade do quadro) e rotação (graus). " +
+      "Use para punch-in ou para girar mídia gravada deitada. Opcional: keyframes [{time (s timeline), scale?, position?, rotation?}].",
     inputSchema: {
       project_path: projectPath,
       sequence: sequenceRef,
       ...clipRef,
       scale: z.number().positive().optional(),
       position: z.tuple([z.number(), z.number()]).optional(),
+      rotation: z.number().optional().describe("Graus (90 = gira no sentido horário)."),
       keyframes: z
-        .array(z.object({ time: z.number(), scale: z.number().optional(), position: z.tuple([z.number(), z.number()]).optional() }))
+        .array(
+          z.object({
+            time: z.number(),
+            scale: z.number().optional(),
+            position: z.tuple([z.number(), z.number()]).optional(),
+            rotation: z.number().optional(),
+          })
+        )
         .optional(),
     },
   },
   async (a) => run("set_clip_transform", a)
+);
+
+const clipKind = z.enum(["video", "audio"]).default("video").describe("Tipo da faixa em 'track'.");
+const linkedOpt = z.boolean().default(true).describe("Também atua no clipe vinculado (áudio do vídeo e vice-versa: mesma mídia, mesmo início/fim).");
+
+server.registerTool(
+  "move_clip",
+  {
+    description: "Move um clipe no tempo, na mesma faixa (sem mudar de faixa). 'to' = novo início em s da timeline, ou 'offset' em s (+/-). Alinhado ao quadro.",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: sequenceRef,
+      kind: clipKind,
+      ...clipRef,
+      to: z.number().min(0).optional(),
+      offset: z.number().optional(),
+      linked: linkedOpt,
+    },
+  },
+  async (a) => run("move_clip", a, 120000)
+);
+
+server.registerTool(
+  "trim_clip",
+  {
+    description:
+      "Apara um clipe pelas bordas, em segundos da timeline: 'start' = nova entrada (o in da mídia acompanha), 'end' = nova saída. " +
+      "Não empurra os vizinhos. Para estender, a mídia precisa ter sobra.",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: sequenceRef,
+      kind: clipKind,
+      ...clipRef,
+      start: z.number().min(0).optional(),
+      end: z.number().positive().optional(),
+      linked: linkedOpt,
+    },
+  },
+  async (a) => run("trim_clip", a, 120000)
+);
+
+server.registerTool(
+  "remove_clips",
+  {
+    description: "Remove clipes de uma faixa (por clip_indexes e/ou at_times). ripple=true fecha o buraco (puxa o que vem depois).",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: sequenceRef,
+      kind: clipKind,
+      track: clipRef.track,
+      clip_indexes: z.array(z.number().int().min(0)).optional(),
+      at_times: z.array(z.number()).optional(),
+      ripple: z.boolean().default(false),
+      linked: linkedOpt,
+    },
+  },
+  async (a) => {
+    try {
+      return ok({ ...(await hub.call("remove_clips", a, 120000)), via: "uxp" });
+    } catch (e) {
+      // Premiere 26.5.3: às vezes createRemoveItemsAction passa a dar "The script object is no longer valid" em
+      // qualquer sequência até reiniciar. Aí removemos pelo ExtendScript (só no projeto ATIVO), com script fixo.
+      if (!/no longer valid/i.test(String(e?.message || e))) return fail(e);
+      try {
+        const r = await hub.call("remove_clips", { ...a, resolve_only: true }, 120000);
+        const code = fs.readFileSync(REMOVE_JSX, "utf8").replace(
+          "(__ARGS__);",
+          () => "(" + JSON.stringify({ project_path: r.project, sequence: r.sequence, sequence_guid: r.sequence_guid, ripple: !!a.ripple, clips: r.clips }) + ");"
+        );
+        const es = await hub.call("debug_eval", { code }, 120000, "cep");
+        if (es.removed !== r.clips.length) throw new Error(`ExtendScript removeu ${es.removed} de ${r.clips.length}: ${JSON.stringify(es)}`);
+        return ok({ removed: es.removed, ripple: !!a.ripple, clips: r.clips, via: "extendscript", uxp_error: String(e.message || e) });
+      } catch (e2) {
+        return fail(new Error(`UXP: ${e.message || e}; ExtendScript: ${e2.message || e2}`));
+      }
+    }
+  }
+);
+
+server.registerTool(
+  "list_effects",
+  {
+    description: "Lista efeitos de vídeo disponíveis (matchName e nome exibido). filter filtra por texto. Mostra também os apelidos aceitos por apply_effect.",
+    inputSchema: { filter: z.string().optional(), limit: z.number().int().positive().default(300) },
+  },
+  async (a) => run("list_effects", a, 60000)
+);
+
+server.registerTool(
+  "apply_effect",
+  {
+    description:
+      "Aplica um efeito de vídeo a um clipe (ou a todos da faixa com all_clips) e ajusta parâmetros. effect = matchName ou apelido: " +
+      "lumetri, drop_shadow, warp_stabilizer, gaussian_blur, transform. params = {nome do parâmetro: valor} (ou {'#índice': valor} " +
+      "quando o nome se repete; veja inspect_clip). Cor = [r,g,b] 0–255. Drop Shadow: Opacity 0–255, Direction em graus, Distance em px. " +
+      "Lumetri: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temperature, Tint, Saturation (100 = neutro), Vibrance. " +
+      "O botão Auto Tone do Lumetri não existe na API. Warp Stabilizer começa a análise sozinho (campo analyzing). " +
+      "reuse=true (padrão) ajusta o efeito se o clipe já o tiver, sem duplicar.",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: sequenceRef,
+      track: clipRef.track,
+      clip_index: clipRef.clip_index,
+      at_time: clipRef.at_time,
+      all_clips: z.boolean().default(false),
+      effect: z.string(),
+      params: z.record(z.string(), z.union([z.number(), z.boolean(), z.array(z.number())])).optional(),
+      reuse: z.boolean().default(true),
+    },
+  },
+  async (a) => run("apply_effect", a, 180000)
+);
+
+const clipLoc = z.object({
+  track_type: z.enum(["video"]).default("video"),
+  track: clipRef.track,
+  clip_index: clipRef.clip_index,
+  at_time: clipRef.at_time,
+});
+server.registerTool(
+  "copy_clip_effects",
+  {
+    description:
+      "Copia efeitos de vídeo de um clipe para outros na mesma sequência, com valores e keyframes (como Colar Atributos). " +
+      "Por padrão copia só os efeitos aplicados (Drop Shadow, Lumetri…), não Motion/Opacity; include_intrinsic=true copia também esses. " +
+      "effects = filtro por matchName ou nome exibido (ex.: ['Drop Shadow']). reuse=true (padrão): se o destino já tem o efeito, " +
+      "sobrescreve os valores em vez de duplicar. Parâmetros sem valor legível (cabeçalhos, tipos não suportados) aparecem em skipped_params.",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: sequenceRef,
+      from: clipLoc,
+      to: z.array(clipLoc).min(1),
+      effects: z.array(z.string()).optional(),
+      include_intrinsic: z.boolean().default(false),
+      reuse: z.boolean().default(true),
+    },
+  },
+  async (a) => run("copy_clip_effects", a, 180000)
+);
+
+server.registerTool(
+  "create_captions_from_srt",
+  {
+    description:
+      "Cria uma faixa de legenda (Subtitle) na sequência a partir de um .srt. Importa o .srt no bin LEGENDAS e cria a faixa via ExtendScript " +
+      "(a UXP 26.5 não cria legenda). Só no projeto ATIVO (create_project e create_project_from_template deixam o projeto novo ativo). " +
+      "O estilo de legenda do projeto não é aplicado pela API: use um template com o estilo como padrão ou aplique depois.",
+    inputSchema: {
+      project_path: projectPath,
+      sequence: sequenceRef,
+      srt_path: z.string().describe("Caminho absoluto do .srt"),
+      start_at: z.number().min(0).default(0).describe("Segundo da timeline onde a legenda começa"),
+      format: z.string().default("subtitle").describe("subtitle (padrão) ou constante Sequence.CAPTION_FORMAT_* do ExtendScript"),
+      bin: z.string().default("LEGENDAS"),
+    },
+  },
+  async (a) => {
+    try {
+      assertAbs(a.srt_path, "srt_path");
+      if (!fs.existsSync(a.srt_path)) throw new Error(`não existe: ${a.srt_path}`);
+      if (!/\.srt$/i.test(a.srt_path)) throw new Error("srt_path deve ser um .srt");
+      const prep = await hub.call("caption_prepare", a, 120000);
+      const code = fs
+        .readFileSync(CAPTION_JSX, "utf8")
+        .replace("(__ARGS__);", () => "(" + JSON.stringify({ project_path: prep.project, sequence: prep.sequence, sequence_guid: prep.sequence_guid, srt_path: a.srt_path, start_at: a.start_at, format: a.format }) + ");");
+      // O fallback CEP instalado só tem comandos fixos + o canal de avaliação; mandamos o script FIXO do repositório.
+      const es = await hub.call("debug_eval", { code }, 120000, "cep");
+      const after = await hub.call("list_caption_tracks", { project_path: prep.project, sequence: prep.sequence_guid }, 60000);
+      const created = after.caption_tracks.length > prep.caption_tracks_before;
+      if (!created) throw new Error(`o ExtendScript respondeu ${JSON.stringify(es)} mas nenhuma faixa de legenda nova apareceu`);
+      return ok({ sequence: prep.sequence, srt: a.srt_path, imported: prep.imported, extendscript: es, caption_tracks: after.caption_tracks });
+    } catch (e) {
+      return fail(e);
+    }
+  }
 );
 
 server.registerTool(

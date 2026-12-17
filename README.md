@@ -15,7 +15,8 @@ Claude Code ──stdio(MCP)──> server/index.mjs ──WebSocket 127.0.0.1:4
 | --- | --- |
 | `server/` | Servidor MCP (Node ≥ 20) + hub WebSocket. A 1ª instância vira dona da porta; outras sessões do Claude viram *relay* e usam a mesma conexão. |
 | `uxp-plugin/` | Plugin UXP (painel). `main.js` = conexão, fila de comandos e trava de escrita. `handlers.js` = comandos (reenviado pelo servidor a cada conexão, então editar o arquivo + `reload_panel_handlers` basta, sem reinstalar). |
-| `cep-fallback/` | Extensão CEP sem janela que executa ExtendScript. Hoje cobre só a troca de texto de MOGRT no Premiere 26.x. |
+| `cep-fallback/` | Extensão CEP sem janela que executa ExtendScript. Cobre a troca de texto de MOGRT no Premiere 26.x e (com o script fixo `server/jsx/caption_from_srt.jsx`) a criação de faixa de legenda. |
+| `templates.allowlist.json` | Pastas de onde `create_project_from_template` aceita templates (padrão: `/Volumes/SSD_CACHE_Macmini-01/_TEMPLATES`). `PPRO_BRIDGE_TEMPLATE_DIRS` (separadas por `:`) substitui a lista. |
 | `presets/` | `Vertical 2160x3840 23.976.sqpreset` (9:16) e `UHD 3840x2160 23.976.sqpreset` (16:9). O vertical é o preset UHD 23,976 da Adobe com as dimensões trocadas. |
 | `test/` | `make_test_media.py` (mídia sintética), `e2e.mjs` (teste ponta a ponta via MCP). |
 | `scripts/` | `pack-ccx.mjs` (empacota o plugin UXP), `call.mjs` (chamada avulsa para depuração). |
@@ -85,6 +86,12 @@ Depois reinicie o Premiere. `ZXPSignCmd` 4.1.3 (macOS, x86_64 via Rosetta) veio 
   direto no painel: deixe o projeto ativo e clique em **Liberar projeto ativo**. A liberação fica salva no
   painel até alguém clicar em *revogar*. A liberação é por caminho do arquivo: uma cópia de um `.prproj`
   liberado é outro projeto e precisa ser liberada de novo.
+- **Templates sem clique.** `create_project_from_template` só aceita templates de uma pasta da allowlist,
+  copia para um caminho que **não existe** (nunca sobrescreve), recusa destino dentro da pasta de templates e
+  libera apenas essa cópia nova (arquivo criado pela ponte). Projetos já existentes continuam pedindo *Permitir*.
+- **ExtendScript com scripts fixos.** `create_captions_from_srt` e o plano B de `remove_clips` mandam ao fallback
+  CEP só scripts fixos do repositório (`server/jsx/`), com os argumentos em JSON; o script confere que o projeto
+  ativo é o alvo. A liberação de escrita é checada antes pela UXP.
 - **Projeto alvo explícito.** As ferramentas aceitam `project_path`; com ele a ponte opera naquele projeto
   mesmo que o editor esteja com outro projeto em foco (UXP). Sem ele, usa o projeto ativo.
 - **ExtendScript só no projeto ativo.** O fallback CEP confere se `app.project.path` é o projeto alvo e
@@ -101,6 +108,7 @@ Depois reinicie o Premiere. `ZXPSignCmd` 4.1.3 (macOS, x86_64 via Rosetta) veio 
 | `bridge_status` | Painel/CEP conectados, versões, modo owner/relay | — |
 | `list_projects`, `get_project_info` | Projetos abertos; sequências (tamanho, fps, duração) | UXP |
 | `create_project`, `open_project`, `close_project` | Projeto novo (liberado); abrir (pede confirmação); fechar (só os criados pela ponte) | UXP |
+| `create_project_from_template` | Copia um template da allowlist para um caminho novo e abre a cópia já liberada (mantém sequências, trilhas, submix/FX, estilos, bins) | Node (cópia) + UXP |
 | `list_items` | Bins, clipes e sequências com caminho de bin e de mídia | UXP |
 | `import_media` | Arquivos e pastas; pasta vira bin, subpasta vira sub-bin; `bin` força destino (`A/B`) | UXP (+ Node lista as pastas) |
 | `create_sequence` | `9:16` (2160x3840) ou `16:9` (3840x2160) a 23,976, ou qualquer `.sqpreset` | UXP |
@@ -108,7 +116,11 @@ Depois reinicie o Premiere. `ZXPSignCmd` 4.1.3 (macOS, x86_64 via Rosetta) veio 
 | `duplicate_sequence`, `rename_sequence`, `delete_sequence` | Clonar (clipes, efeitos, efeitos de faixa, submix, legendas) e renomear; apagar (sem perguntar só as criadas pela ponte) | UXP (`createCloneAction`, `createSetNameAction`, `deleteSequence`) |
 | `list_caption_tracks`, `set_caption_track_enabled` | Listar faixas de legenda; ligar/desligar (a API não apaga faixa de legenda) | UXP |
 | `place_clips` | Lista ordenada com in/out em segundos da mídia, faixa V/A, butt-join automático | UXP |
-| `set_clip_transform` | Escala (%) e posição (pixels) de um clipe; keyframes opcionais | UXP |
+| `set_clip_transform` | Escala (%), posição (pixels) e rotação (graus) de um clipe; keyframes opcionais | UXP |
+| `move_clip`, `trim_clip`, `remove_clips` | Mover no tempo (`to`/`offset`), aparar cabeça/cauda (s da timeline), remover (com ou sem ripple); por padrão levam junto o áudio/vídeo vinculado | UXP (`createMoveAction`, `createSetStart/EndAction`, `createRemoveItemsAction`); remoção cai no ExtendScript (projeto ativo) se a UXP falhar |
+| `list_effects`, `apply_effect` | Listar efeitos de vídeo; aplicar por matchName ou apelido (`lumetri`, `drop_shadow`, `warp_stabilizer`, `gaussian_blur`, `transform`) em um clipe ou na faixa toda, com parâmetros | UXP (`VideoFilterFactory`) |
+| `copy_clip_effects` | Copiar efeitos de vídeo de um clipe para outros, com valores e keyframes (como Colar Atributos); filtro `effects`, `include_intrinsic` para Motion/Opacity, `reuse` sobrescreve sem duplicar | UXP (`VideoFilterFactory`, `createAppendComponentAction`, `createAddKeyframeAction`) |
+| `create_captions_from_srt` | Faixa de legenda *Subtitle* a partir de `.srt` (só no projeto ativo) | UXP (importa) + ExtendScript (`createCaptionTrack`) |
 | `import_mogrt` | Insere `.mogrt` na faixa/tempo; ajusta duração; devolve os Graphic Parameters | UXP |
 | `inspect_clip` | Componentes e parâmetros de um clipe | UXP |
 | `set_mogrt_text` | Troca textos do MOGRT | UXP no 27+, ExtendScript no 26.x |
@@ -119,8 +131,9 @@ Depois reinicie o Premiere. `ZXPSignCmd` 4.1.3 (macOS, x86_64 via Rosetta) veio 
 | `reload_panel_handlers` | Reenvia `handlers.js` ao painel | — |
 
 Convenções: tempos em segundos; faixas como no Premiere (V1 = 1, A2 = 2). Em `place_clips`, `in`/`out` são
-segundos **desde o início do arquivo** (a ponte soma o timecode inicial da mídia, testado com TC 01:00:00:00);
-cortes são alinhados ao quadro da sequência.
+segundos **desde o 1º quadro do arquivo**, nunca timecode absoluto: com XAVC de TC 19:09:14:00, o 1º quadro é
+`in = 0` (quem calcula por TC subtrai o TC inicial). Até 12/12 a ponte somava o TC de novo e o clipe saía vazio;
+agora `place_clips` também recusa `out` depois do fim da mídia. Cortes são alinhados ao quadro da sequência.
 
 ## Teste ponta a ponta
 
@@ -132,9 +145,12 @@ cortes são alinhados ao quadro da sequência.
 node test/e2e.mjs
 ```
 
-Cria `test/out/run_<data>/TESTE_bridge_<data>.prproj`, monta a sequência 9:16 (3 clipes cortados encostados,
-punch-in de 125% no 2º, MOGRT do After Effects com o campo *Title* trocado, música a −21 dB na A2,
-marcador), exporta `frame_3s.png`, salva e **fecha** o projeto (`E2E_KEEP_OPEN=1` para deixar aberto).
+Monta um template de teste em `test/out/run_<data>/_TEMPLATES/` (liberado só para o servidor do teste), confere
+as recusas de `create_project_from_template` e cria `TESTE_bridge_<data>.prproj` a partir dele, sem clique. Monta a
+sequência 9:16 (3 clipes cortados encostados; o `clip_C` tem TC 01:00:00:00 e o quadro é conferido pela cor),
+punch-in de 125% e rotação de 90°, MOGRT do After Effects com o campo *Title* trocado, Lumetri/Drop Shadow/Warp,
+música a −21 dB na A2, marcador, mover/aparar/remover com áudio vinculado e legenda a partir de SRT. Exporta
+quadros, salva e **fecha** o projeto (`E2E_KEEP_OPEN=1` para deixar aberto).
 Relatório em `e2e_report.json`. Usa só mídia sintética (nada de material de cliente).
 
 Ver [docs/LIMITACOES.md](docs/LIMITACOES.md) para o que a API UXP não cobre e o que ficou em ExtendScript.

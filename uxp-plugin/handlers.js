@@ -32,6 +32,7 @@ module.exports = function createHandlers(ctx) {
   }
 
   /** Executa ações numa transação desfazível. build() roda dentro do lockedAccess e devolve Action[]. */
+  let txCount = 0; // quantas transações já foram aplicadas (para saber se um comando pode ser repetido)
   function tx(project, undo, build) {
     let ok = false;
     let err = null;
@@ -45,7 +46,8 @@ module.exports = function createHandlers(ctx) {
         err = e;
       }
     });
-    if (err) throw err;
+    if (err) throw err; // erro ao montar as ações: nada foi aplicado
+    txCount++; // a partir daqui o Premiere pode ter aplicado algo: o comando não é mais repetido
     if (!ok) throw new Error(`a transação '${undo}' não foi aplicada pelo Premiere`);
     return ok;
   }
@@ -209,6 +211,133 @@ module.exports = function createHandlers(ctx) {
     return items[i];
   }
 
+  /** Segundos -> ticks (número) alinhados ao quadro. */
+  const alignTicks = (sec, tpf) => Math.round((Number(sec) * TPS) / tpf) * tpf;
+  const ttTicks = (ticks) => ppro.TickTime.createWithTicks(String(ticks));
+  const tk = (t) => Number(t.ticksNumber !== undefined ? t.ticksNumber : t.ticks);
+
+  /** Seleção vazia, sem tocar na seleção do editor (createEmptySelection devolve a seleção por callback). */
+  function emptySelection() {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const fin = (s) => { if (!done && s && typeof s.addItem === "function") { done = true; resolve(s); } };
+      try {
+        const r = ppro.TrackItemSelection.createEmptySelection((s) => fin(s));
+        if (r && typeof r.then === "function") r.then(fin, () => {});
+        else fin(r);
+      } catch (e) { reject(e); return; }
+      setTimeout(() => { if (!done) reject(new Error("createEmptySelection não respondeu")); }, 5000);
+    });
+  }
+
+  async function mediaPathOf(it) {
+    try { return await ppro.ClipProjectItem.cast(await it.getProjectItem()).getMediaFilePath(); } catch (e) { return null; }
+  }
+
+  /** Clipes da outra mídia (áudio de um vídeo e vice-versa) com a mesma mídia e o mesmo início/fim: o "link" do Premiere. */
+  async function linkedPartners(seq, it, kind) {
+    const other = kind === "audio" ? "video" : "audio";
+    const s = ticksToSec(await it.getStartTime());
+    const e = ticksToSec(await it.getEndTime());
+    const mp = await mediaPathOf(it);
+    if (!mp) return [];
+    const n = other === "audio" ? await seq.getAudioTrackCount() : await seq.getVideoTrackCount();
+    const out = [];
+    for (let t = 1; t <= n; t++) {
+      for (const x of await trackItems(seq, other, t)) {
+        const xs = ticksToSec(await x.getStartTime());
+        const xe = ticksToSec(await x.getEndTime());
+        if (Math.abs(xs - s) < 1e-3 && Math.abs(xe - e) < 1e-3 && (await mediaPathOf(x)) === mp) out.push(x);
+      }
+    }
+    return out;
+  }
+
+  /** Clipe alvo (+ vinculados, se pedido). */
+  async function targetsWithLinked(seq, kind, a) {
+    return retryStale(async () => {
+      const it = await pickClip(seq, kind, a);
+      const list = [it];
+      if (a.linked !== false) for (const x of await linkedPartners(seq, it, kind)) list.push(x);
+      return list;
+    });
+  }
+
+  // Logo depois de uma edição, os TrackItems lidos antes (e às vezes os relidos) ficam "The script object is no
+  // longer valid" por alguns instantes. Só LEITURAS passam por aqui (nunca a ação), para não aplicar nada duas vezes.
+  const isStale = (e) => /no longer valid/i.test(String(e && e.message ? e.message : e));
+  async function retryStale(fn, tries = 8) {
+    for (let i = 0; ; i++) {
+      try { return await fn(); } catch (e) {
+        if (!isStale(e) || i >= tries - 1) throw e;
+        await new Promise((r) => setTimeout(r, 150 * (i + 1)));
+      }
+    }
+  }
+  /** Relê o clipe (e os vinculados) que começa em startSec na faixa, depois de uma edição. */
+  async function describeAfter(seq, kind, a, startSec) {
+    await new Promise((r) => setTimeout(r, 100));
+    const list = await targetsWithLinked(seq, kind, { track: a.track, at_time: startSec + 0.001, linked: a.linked });
+    return retryStale(async () => { const out = []; for (const x of list) out.push(await describeClip(x)); return out; });
+  }
+
+  const EFFECT_ALIASES = {
+    lumetri: "AE.ADBE Lumetri",
+    drop_shadow: "AE.ADBE Drop Shadow",
+    warp_stabilizer: "AE.ADBE SubspaceStabilizer",
+    gaussian_blur: "AE.ADBE Gaussian Blur 2",
+    transform: "AE.ADBE Geometry2",
+  };
+
+  /** Converte o valor recebido em JSON para o tipo que o parâmetro espera. */
+  function effectValue(v) {
+    if (Array.isArray(v) && (v.length === 3 || v.length === 4) && v.every((x) => typeof x === "number")) {
+      // cor [r,g,b(,a)] em 0..255
+      const [r, g, b, al] = v;
+      try { return new ppro.Color(r / 255, g / 255, b / 255, al === undefined ? 1 : al / 255); } catch (e) {}
+      return v;
+    }
+    return v;
+  }
+
+  /** params = {nome: valor} ou {"#índice": valor}. Nome repetido (ex.: Saturation no Lumetri) pega o 1º. */
+  async function setComponentParams(project, comp, params, refetch) {
+    const results = [];
+    const entries = Object.entries(params || {});
+    if (!entries.length) return results;
+    const pairs = [];
+    for (const [key, raw] of entries) {
+      const hit = key.startsWith("#") ? comp.params.find((x) => x.index === Number(key.slice(1))) : comp.params.find((x) => x.name === key);
+      if (!hit) { results.push({ param: key, ok: false, error: "parâmetro não encontrado (veja inspect_clip)" }); continue; }
+      pairs.push({ key, hit, value: effectValue(raw) });
+    }
+    for (const pr of pairs) {
+      try {
+        // Depois de uma transação os objetos de parâmetro podem ficar inválidos: relê o componente a cada ajuste.
+        if (refetch) {
+          const fresh = await retryStale(refetch);
+          const h2 = fresh && fresh.params.find((x) => x.index === pr.hit.index);
+          if (h2) pr.hit = h2;
+        }
+        tx(project, `${comp.displayName}: ${pr.key}`, () => {
+          const acts = [];
+          if (pr.hit.param.isTimeVarying()) acts.push(pr.hit.param.createSetTimeVaryingAction(false));
+          acts.push(pr.hit.param.createSetValueAction(pr.hit.param.createKeyframe(pr.value), true));
+          return acts;
+        });
+        let now = await paramValue(pr.hit.param);
+        if (typeof now === "string" && /no longer valid/i.test(now) && refetch) {
+          const fresh = await retryStale(refetch);
+          now = await paramValue(fresh.params.find((x) => x.index === pr.hit.index).param);
+        }
+        results.push({ param: pr.key, index: pr.hit.index, ok: true, now: now && typeof now === "object" ? JSON.parse(JSON.stringify(now)) : now });
+      } catch (e) {
+        results.push({ param: pr.key, ok: false, error: String(e && e.message ? e.message : e) });
+      }
+    }
+    return results;
+  }
+
   async function describeClip(it) {
     const out = {
       name: await it.getName(),
@@ -252,6 +381,16 @@ module.exports = function createHandlers(ctx) {
       list.push({ index: i, matchName: await comp.getMatchName(), displayName: await comp.getDisplayName(), comp, params });
     }
     return list;
+  }
+
+  // Componentes cujos parâmetros todos já foram lidos sem problema.
+  const SAFE_COMPONENTS = new Set(["AE.ADBE Opacity", "AE.ADBE Motion", "AE.ADBE Capsule", "AE.ADBE Drop Shadow"]);
+  const UNSAFE_PARAM = /blob|lut|analytics|asset|progress|custom layer|unused|selector|curves|statuscounter|^key$|color$/i;
+  function isSafeParam(comp, pr) {
+    if (SAFE_COMPONENTS.has(comp.matchName) || /volume/i.test(comp.matchName)) return true;
+    const n = String(pr.name || "").trim();
+    if (!n) return false;
+    return !UNSAFE_PARAM.test(n);
   }
 
   function findParam(comps, compMatch, names) {
@@ -394,8 +533,27 @@ module.exports = function createHandlers(ctx) {
 
   installPanelUI();
 
+  /** Repete o comando inteiro se ele falhar com "no longer valid" ANTES de aplicar qualquer transação. */
+  function withStaleRetry(cmds) {
+    for (const [name, c] of Object.entries(cmds)) {
+      const run = c.run;
+      c.run = async (args) => {
+        for (let i = 0; ; i++) {
+          const before = txCount;
+          try { return await run(args); } catch (e) {
+            if (!isStale(e) || txCount !== before || i >= 7) throw e;
+            const where = String((e && e.stack) || "").split("\n").slice(1, 4).map((l) => l.trim()).join(" | ");
+            ctx.log(`${name}: objeto inválido logo após edição; repetindo (${i + 1}) [${where}]`);
+            await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+          }
+        }
+      };
+    }
+    return cmds;
+  }
+
   // ---------------- comandos ----------------
-  return {
+  return withStaleRetry({
     ping: {
       run: async () => ({ pong: true, host: uxp.host && uxp.host.version, time: new Date().toISOString() }),
     },
@@ -440,6 +598,38 @@ module.exports = function createHandlers(ctx) {
       },
     },
 
+    open_template_copy: {
+      // Só é chamado pelo servidor (create_project_from_template) depois de COPIAR o template de uma pasta da
+      // allowlist para um caminho que não existia. A cópia é um arquivo que a própria ponte criou: nasce
+      // liberada, como em create_project. Nunca usar para projetos que já existiam.
+      run: async (a) => {
+        if (!a.path || !/\.prproj$/i.test(a.path)) throw new Error("caminho inválido para a cópia do template");
+        const already = (await openProjects()).find((x) => String(x.path).toLowerCase() === a.path.toLowerCase());
+        if (already) throw new Error(`a cópia já está aberta no Premiere (não é um arquivo novo): ${a.path}`);
+        if (ctx.isGranted(a.path)) throw new Error(`já existia uma liberação para ${a.path}; a cópia precisa ser um arquivo novo`);
+        ctx.grant(a.path, "criado pela ponte (template)");
+        let opts;
+        try {
+          opts = new ppro.OpenProjectOptions();
+          opts.setShowWarningDialog(false);
+          opts.setShowConvertProjectDialog(false);
+          opts.setAddToMRUList(true);
+        } catch (e) { opts = undefined; }
+        let p;
+        try {
+          p = await ppro.Project.open(a.path, opts);
+        } catch (e) {
+          ctx.revoke(a.path);
+          throw e;
+        }
+        if (!p) { ctx.revoke(a.path); throw new Error("o Premiere não abriu a cópia do template"); }
+        if (p.path && !ctx.isGranted(p.path)) ctx.grant(p.path, "criado pela ponte (template)");
+        const seqs = [];
+        try { for (const s of await p.getSequences()) seqs.push(s.name); } catch (e) {}
+        return { name: p.name, path: p.path, template: a.template, write_granted: ctx.isGranted(p.path), sequences: seqs };
+      },
+    },
+
     open_project: {
       run: async (a) => {
         const already = (await openProjects()).find((x) => String(x.path).toLowerCase() === a.path.toLowerCase());
@@ -465,7 +655,7 @@ module.exports = function createHandlers(ctx) {
       run: async (a) => {
         const p = await getProject(a.project_path);
         const g = ctx.grants().find((x) => x.path.toLowerCase() === p.path.toLowerCase());
-        if (!g || g.why !== "criado pela ponte") throw new Error("só fecho projetos criados pela ponte (create_project)");
+        if (!g || !String(g.why).startsWith("criado pela ponte")) throw new Error("só fecho projetos criados pela ponte (create_project / create_project_from_template)");
         if (a.save !== false) await p.save();
         let opts;
         try {
@@ -668,15 +858,22 @@ module.exports = function createHandlers(ctx) {
         for (const c of a.clips) {
           const item = await findItem(p, c.item);
           const clip = ppro.ClipProjectItem.cast(item);
-          // in/out relativos ao início da mídia (somamos o timecode inicial do arquivo, se houver)
-          let mediaStart = 0;
+          // in/out em segundos desde o início do ARQUIVO. createSetInOutPointsAction já trabalha relativo ao
+          // início da mídia: NÃO somar Media.start (timecode inicial). Somar mandava o corte para depois do fim
+          // da mídia (quadro vazio/branco com XAVC TC 19:09:14 e com TC 01:00:00:00 no teste).
+          let mediaDur = null;
+          let mediaTc = 0;
           try {
             const media = await clip.getMedia();
-            const st = media.getStart ? media.getStart() : await media.start;
-            mediaStart = ticksToSec(st) || 0;
+            mediaDur = ticksToSec(media.duration);
+            mediaTc = ticksToSec(media.start) || 0;
           } catch (e) {}
-          const inT = ttf(mediaStart + c.in, tpf);
-          const outT = ttf(mediaStart + c.out, tpf);
+          if (mediaDur && c.out > mediaDur + 0.05) {
+            const hint = mediaTc > 0 && c.in >= mediaTc - 1 ? ` (parece timecode absoluto: subtraia o TC inicial ${round3(mediaTc)} s)` : "";
+            throw new Error(`out ${c.out}s passa do fim da mídia ${item.name} (${round3(mediaDur)} s)${hint}`);
+          }
+          const inT = ttf(c.in, tpf);
+          const outT = ttf(c.out, tpf);
           const durTicks = Number(outT.ticksNumber) - Number(inT.ticksNumber);
           if (durTicks <= 0) throw new Error(`out <= in para ${c.item}`);
           const startTicks = c.start !== undefined && c.start !== null ? Math.round((c.start * TPS) / tpf) * tpf : cursorTicks;
@@ -714,6 +911,9 @@ module.exports = function createHandlers(ctx) {
         for (const c of comps) {
           const params = [];
           for (const pr of c.params) {
+            // Ler o valor de parâmetros internos (sem nome, "Blob", LUT, dados de análise) derrubou o Premiere 26.5.3
+            // (inspect_clip num clipe com Lumetri, 12/12). Esses ficam sem valor.
+            if (!isSafeParam(c, pr)) { params.push({ index: pr.index, name: pr.name, value: null, skipped: "interno" }); continue; }
             let tv = null;
             try { tv = pr.param.isTimeVarying(); } catch (e) {}
             params.push({ index: pr.index, name: pr.name, value: await paramValue(pr.param), time_varying: tv });
@@ -735,7 +935,10 @@ module.exports = function createHandlers(ctx) {
         const isMotion = (c) => c.matchName === "AE.ADBE Motion" || c.displayName === "Motion";
         const scaleP = findParam(comps, isMotion, ["Scale", "Escala"]);
         const posP = findParam(comps, isMotion, ["Position", "Posição"]);
+        const rotP = findParam(comps, isMotion, ["Rotation", "Rotação"]);
         if (!scaleP || !posP) throw new Error("não achei Motion > Scale/Position no clipe");
+        const wantsRot = a.rotation !== undefined || (a.keyframes || []).some((k) => k.rotation !== undefined);
+        if (wantsRot && !rotP) throw new Error("não achei Motion > Rotation no clipe");
         // A API UXP usa posição normalizada (0..1); a ferramenta recebe pixels.
         const toPoint = (xy) => new ppro.PointF(xy[0] / frame.width, xy[1] / frame.height);
         const clipStart = ticksToSec(await it.getStartTime());
@@ -752,10 +955,15 @@ module.exports = function createHandlers(ctx) {
               if (posP.isTimeVarying()) acts.push(posP.createSetTimeVaryingAction(false));
               acts.push(posP.createSetValueAction(posP.createKeyframe(toPoint(a.position)), true));
             }
+            if (a.rotation !== undefined) {
+              if (rotP.isTimeVarying()) acts.push(rotP.createSetTimeVaryingAction(false));
+              acts.push(rotP.createSetValueAction(rotP.createKeyframe(Number(a.rotation)), true));
+            }
             return acts;
           });
           if (a.scale !== undefined) changes.push(`scale=${a.scale}`);
           if (a.position) changes.push(`position=${a.position}`);
+          if (a.rotation !== undefined) changes.push(`rotation=${a.rotation}`);
         } else {
           // keyframes: tempo da timeline -> tempo do clipe (relativo ao in point da mídia)
           const kTime = (t) => tt(clipIn + (Number(t) - clipStart));
@@ -763,8 +971,10 @@ module.exports = function createHandlers(ctx) {
             const acts = [];
             const needScale = a.keyframes.some((k) => k.scale !== undefined);
             const needPos = a.keyframes.some((k) => k.position);
+            const needRot = a.keyframes.some((k) => k.rotation !== undefined);
             if (needScale && !scaleP.isTimeVarying()) acts.push(scaleP.createSetTimeVaryingAction(true));
             if (needPos && !posP.isTimeVarying()) acts.push(posP.createSetTimeVaryingAction(true));
+            if (needRot && !rotP.isTimeVarying()) acts.push(rotP.createSetTimeVaryingAction(true));
             return acts;
           });
           tx(p, "transform keyframes", () => {
@@ -780,12 +990,359 @@ module.exports = function createHandlers(ctx) {
                 kf.position = kTime(k.time);
                 acts.push(posP.createAddKeyframeAction(kf));
               }
+              if (k.rotation !== undefined) {
+                const kf = rotP.createKeyframe(Number(k.rotation));
+                kf.position = kTime(k.time);
+                acts.push(rotP.createAddKeyframeAction(kf));
+              }
             }
             return acts;
           });
           changes.push(`${a.keyframes.length} keyframe(s)`);
         }
-        return { clip: await describeClip(it), changes, scale_now: await paramValue(scaleP), position_now: await paramValue(posP) };
+        return {
+          clip: await describeClip(it),
+          changes,
+          scale_now: await paramValue(scaleP),
+          position_now: await paramValue(posP),
+          rotation_now: rotP ? await paramValue(rotP) : null,
+        };
+      },
+    },
+
+    move_clip: {
+      // Move no tempo (mesma faixa). to = novo início (s timeline) ou offset (s). linked = leva o áudio/vídeo vinculado.
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const kind = a.kind || "video";
+        const list = await targetsWithLinked(seq, kind, a);
+        const tpf = await frameTicks(seq);
+        const cur = await retryStale(async () => tk(await list[0].getStartTime()));
+        let target;
+        if (a.to !== undefined && a.to !== null) target = alignTicks(a.to, tpf);
+        else if (a.offset !== undefined && a.offset !== null) target = alignTicks(cur / TPS + Number(a.offset), tpf);
+        else throw new Error("informe 'to' (novo início) ou 'offset' (segundos)");
+        if (target < 0) throw new Error("o clipe iria para antes do início da sequência");
+        const delta = target - cur;
+        await requireWrite(p, `mover clipe ${await list[0].getName()} para ${round3(target / TPS)} s`);
+        const name = await list[0].getName();
+        if (delta !== 0) tx(p, `mover ${name}`, () => list.map((x) => x.createMoveAction(ttTicks(delta))));
+        return { moved: list.length, delta: round3(delta / TPS), clips: await describeAfter(seq, kind, a, target / TPS) };
+      },
+    },
+
+    trim_clip: {
+      // Apara pelas bordas, em segundos da timeline: start = nova entrada (corta/estende a cabeça, ajusta o in),
+      // end = nova saída (corta/estende a cauda). Não empurra os vizinhos (sem ripple).
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const kind = a.kind || "video";
+        const list = await targetsWithLinked(seq, kind, a);
+        const tpf = await frameTicks(seq);
+        if ((a.start === undefined || a.start === null) && (a.end === undefined || a.end === null)) throw new Error("informe start e/ou end (s da timeline)");
+        const [s0, e0] = await retryStale(async () => [ticksToSec(await list[0].getStartTime()), ticksToSec(await list[0].getEndTime())]);
+        const ns = a.start !== undefined && a.start !== null ? Number(a.start) : s0;
+        const ne = a.end !== undefined && a.end !== null ? Number(a.end) : e0;
+        if (ne - ns < 1 / 60) throw new Error(`o clipe ficaria sem duração (start ${ns}, end ${ne})`);
+        const name = await list[0].getName();
+        await requireWrite(p, `aparar clipe ${name} para ${round3(ns)}–${round3(ne)} s`);
+        tx(p, `aparar ${name}`, () => {
+          const acts = [];
+          for (const x of list) {
+            if (a.start !== undefined && a.start !== null) acts.push(x.createSetStartAction(ttTicks(alignTicks(ns, tpf))));
+            if (a.end !== undefined && a.end !== null) acts.push(x.createSetEndAction(ttTicks(alignTicks(ne, tpf))));
+          }
+          return acts;
+        });
+        return { trimmed: list.length, clips: await describeAfter(seq, kind, a, alignTicks(ns, tpf) / TPS) };
+      },
+    },
+
+    remove_clips: {
+      // Remove clipes de uma faixa (clip_indexes e/ou at_times). ripple = fecha o buraco. linked = remove também o vinculado.
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const kind = a.kind || "video";
+        const refs = [];
+        for (const i of a.clip_indexes || []) refs.push({ track: a.track, clip_index: i });
+        for (const t of a.at_times || []) refs.push({ track: a.track, at_time: t });
+        if (!refs.length) throw new Error("informe clip_indexes e/ou at_times");
+        // resolve tudo ANTES de remover (os índices mudam depois)
+        const items = [];
+        const seen = new Set();
+        for (const r of refs) {
+          const group = await targetsWithLinked(seq, kind, { ...r, linked: a.linked });
+          for (let gi = 0; gi < group.length; gi++) {
+            const x = group[gi];
+            const k = gi === 0 ? kind : kind === "audio" ? "video" : "audio";
+            const key = `${k}|${await x.getTrackIndex()}|${tk(await x.getStartTime())}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push({ x, k });
+          }
+        }
+        const desc = [];
+        for (const { x, k } of items) desc.push({ ...(await describeClip(x)), track: `${k === "audio" ? "A" : "V"}${(await x.getTrackIndex()) + 1}` });
+        await requireWrite(p, `remover ${items.length} clipe(s) da timeline${a.ripple ? " (ripple)" : ""}`);
+        // resolve_only: só resolve e checa a liberação (o servidor remove pelo ExtendScript quando a UXP falha).
+        if (a.resolve_only) return { resolved: items.length, ripple: !!a.ripple, clips: desc, project: p.path, sequence: seq.name, sequence_guid: gstr(seq.guid) };
+        const sel = await emptySelection();
+        for (const { x } of items) sel.addItem(x);
+        const editor = ppro.SequenceEditor.getEditor(seq);
+        tx(p, `remover ${items.length} clipe(s)`, () => [editor.createRemoveItemsAction(sel, !!a.ripple, ppro.Constants.MediaType.ANY, false)]);
+        return { removed: items.length, ripple: !!a.ripple, clips: desc };
+      },
+    },
+
+    list_effects: {
+      run: async (a) => {
+        const names = await ppro.VideoFilterFactory.getMatchNames();
+        let display = [];
+        try { display = await ppro.VideoFilterFactory.getDisplayNames(); } catch (e) {}
+        const rows = names.map((m, i) => ({ matchName: m, displayName: display[i] || null }));
+        const q = a.filter ? String(a.filter).toLowerCase() : null;
+        const hits = q ? rows.filter((r) => r.matchName.toLowerCase().includes(q) || String(r.displayName || "").toLowerCase().includes(q)) : rows;
+        return { count: hits.length, aliases: EFFECT_ALIASES, effects: hits.slice(0, a.limit || 300) };
+      },
+    },
+
+    apply_effect: {
+      // Aplica efeito de vídeo (matchName ou apelido) em um clipe ou em todos da faixa e ajusta parâmetros.
+      // reuse=true (padrão): se o clipe já tem esse efeito, só ajusta os parâmetros (não duplica).
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const matchName = EFFECT_ALIASES[a.effect] || a.effect;
+        const known = await ppro.VideoFilterFactory.getMatchNames();
+        if (!known.includes(matchName)) throw new Error(`efeito desconhecido: ${a.effect} (use list_effects; apelidos: ${Object.keys(EFFECT_ALIASES).join(", ")})`);
+        const clips = a.all_clips ? await trackItems(seq, "video", a.track) : [await pickClip(seq, "video", a)];
+        if (!clips.length) throw new Error(`faixa V${a.track} está vazia`);
+        await requireWrite(p, `aplicar ${matchName} em ${clips.length} clipe(s) da V${a.track}`);
+        const out = [];
+        for (let ci = 0; ci < clips.length; ci++) {
+          const it = clips[ci];
+          // referência para reler o clipe depois de uma transação (o objeto antigo pode ficar inválido)
+          const ref = a.all_clips ? { track: a.track, clip_index: ci } : { track: a.track, clip_index: a.clip_index, at_time: a.at_time };
+          let comps = await components(await it.getComponentChain());
+          let comp = a.reuse !== false ? comps.filter((c) => c.matchName === matchName).pop() : null;
+          let added = false;
+          if (!comp) {
+            const fx = await ppro.VideoFilterFactory.createComponent(matchName);
+            const chain = await it.getComponentChain();
+            tx(p, `efeito ${matchName}`, () => [chain.createAppendComponentAction(fx)]);
+            added = true;
+            comps = await retryStale(async () => components(await (await pickClip(await getSequence(p, gstr(seq.guid)), "video", ref)).getComponentChain()));
+            comp = comps.filter((c) => c.matchName === matchName).pop();
+            if (!comp) throw new Error(`o Premiere não adicionou ${matchName}`);
+          }
+          const compIndex = comp.index;
+          const refetch = async () => {
+            const s2 = await getSequence(p, gstr(seq.guid));
+            const it2 = await pickClip(s2, "video", ref);
+            return (await components(await it2.getComponentChain())).find((c) => c.index === compIndex);
+          };
+          const params = await setComponentParams(p, comp, a.params, refetch);
+          out.push({ clip: await retryStale(async () => describeClip(await pickClip(await getSequence(p, gstr(seq.guid)), "video", ref))), effect: comp.displayName, matchName, component_index: comp.index, added, params });
+        }
+        let analyzing = null;
+        try { analyzing = !(await seq.isDoneAnalyzingForVideoEffects()); } catch (e) {}
+        return { sequence: seq.name, applied: out, analyzing };
+      },
+    },
+
+    copy_clip_effects: {
+      // Copia efeitos de vídeo (com os valores e keyframes) de um clipe para outros, como Copiar/Colar Atributos.
+      // Por padrão copia só os efeitos aplicados (não Motion/Opacity); include_intrinsic copia também esses dois.
+      // effects = filtro por matchName ou nome exibido. reuse=true: se o destino já tem o efeito, sobrescreve os valores.
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const seqRef = gstr(seq.guid);
+        const INTRINSIC = ["AE.ADBE Opacity", "AE.ADBE Motion"];
+        for (const r of [a.from, ...(a.to || [])]) {
+          if (r && r.track_type && r.track_type !== "video") throw new Error("copy_clip_effects só copia efeitos de vídeo (track_type video)");
+        }
+        if (!a.to || !a.to.length) throw new Error("informe 'to' (lista de clipes destino)");
+        const wanted = (a.effects || []).map((x) => String(x).toLowerCase());
+        const pick = (c) =>
+          (a.include_intrinsic || !INTRINSIC.includes(c.matchName)) &&
+          (!wanted.length || wanted.includes(String(c.matchName).toLowerCase()) || wanted.includes(String(c.displayName).toLowerCase()));
+
+        // 1) lê a origem inteira para dados simples (os objetos da UXP podem ficar inválidos depois de uma edição)
+        const plain = (v) => {
+          if (v && v.constructor && v.constructor.name === "Color") return { color: [v.red, v.green, v.blue, v.alpha] };
+          if (v && typeof v === "object" && v.constructor && v.constructor.name === "PointF") return { point: [v.x, v.y] };
+          return { raw: v };
+        };
+        const revive = (pv) => {
+          if (pv.color) return new ppro.Color(pv.color[0], pv.color[1], pv.color[2], pv.color[3]);
+          if (pv.point) return new ppro.PointF(pv.point[0], pv.point[1]);
+          return pv.raw;
+        };
+        const unwrapStart = (k) => {
+          if (k && k.constructor && k.constructor.name === "Color") return k;
+          const v = k && k.value !== undefined ? k.value : k;
+          return v && typeof v === "object" && v.value !== undefined ? v.value : v;
+        };
+        const src = await retryStale(async () => {
+          const it = await pickClip(seq, "video", a.from);
+          const inSec = ticksToSec(await it.getInPoint());
+          const comps = (await components(await it.getComponentChain())).filter(pick);
+          const out = [];
+          for (const c of comps) {
+            const params = [];
+            for (const pr of c.params) {
+              const row = { index: pr.index, name: pr.name };
+              try {
+                let tv = false;
+                try { tv = pr.param.isTimeVarying(); } catch (e) {}
+                if (tv) {
+                  row.keyframes = [];
+                  for (const t of pr.param.getKeyframeListAsTickTimes() || []) {
+                    const kf = pr.param.getKeyframePtr(t);
+                    const val = kf && kf.value !== undefined ? kf.value : kf;
+                    row.keyframes.push({ sec: ticksToSec(t) - inSec, v: plain(val && typeof val === "object" && val.value !== undefined ? val.value : val) });
+                  }
+                } else {
+                  const v = unwrapStart(await pr.param.getStartValue());
+                  if (v === null || v === undefined) row.skip = "sem valor legível (cabeçalho/grupo ou tipo não suportado)";
+                  else row.v = plain(v);
+                }
+              } catch (e) {
+                row.skip = String(e && e.message ? e.message : e);
+              }
+              params.push(row);
+            }
+            out.push({ matchName: c.matchName, displayName: c.displayName, params });
+          }
+          return { name: await it.getName(), effects: out };
+        });
+        if (!src.effects.length) throw new Error(`o clipe de origem não tem efeitos para copiar${wanted.length ? ` com o filtro ${a.effects.join(", ")}` : ""}`);
+
+        await requireWrite(p, `copiar ${src.effects.map((e) => e.displayName).join(", ")} de ${src.name} para ${a.to.length} clipe(s)`);
+
+        // 2) aplica em cada destino
+        const results = [];
+        for (const ref of a.to) {
+          const dstRead = async () => {
+            const s2 = await getSequence(p, seqRef);
+            const it = await pickClip(s2, "video", ref);
+            return { it, inSec: ticksToSec(await it.getInPoint()), comps: await components(await it.getComponentChain()) };
+          };
+          const row = { clip: null, effects: [] };
+          try {
+            let d = await retryStale(dstRead);
+            row.clip = await d.it.getName();
+            for (const fx of src.effects) {
+              const fr = { effect: fx.displayName, added: false, set: 0, keyframed: 0, errors: [] };
+              let comp = a.reuse !== false ? d.comps.filter((c) => c.matchName === fx.matchName).pop() : null;
+              if (!comp) {
+                if (INTRINSIC.includes(fx.matchName)) { fr.errors.push("o destino não tem esse componente fixo"); row.effects.push(fr); continue; }
+                const created = await ppro.VideoFilterFactory.createComponent(fx.matchName);
+                const chain = await d.it.getComponentChain();
+                tx(p, `efeito ${fx.displayName}`, () => [chain.createAppendComponentAction(created)]);
+                fr.added = true;
+                d = await retryStale(dstRead);
+                comp = d.comps.filter((c) => c.matchName === fx.matchName).pop();
+                if (!comp) { fr.errors.push("o Premiere não adicionou o efeito"); row.effects.push(fr); continue; }
+              }
+              const compIndex = comp.index;
+              const dstIn = d.inSec;
+              // 2a) liga/desliga o modo keyframe conforme a origem (transação própria: os parâmetros mudam de estado)
+              const fresh = async () => (await retryStale(dstRead)).comps.find((c) => c.index === compIndex);
+              comp = await fresh();
+              const isTV = (sp) => {
+                const dp = comp.params.find((x) => x.index === sp.index);
+                try { return !!(dp && dp.param.isTimeVarying()); } catch (e) { return false; }
+              };
+              if (fx.params.some((sp) => !sp.skip && (sp.keyframes || isTV(sp)))) tx(p, `${fx.displayName}: modo keyframe`, () => {
+                const acts = [];
+                for (const sp of fx.params) {
+                  if (sp.skip) continue;
+                  const dp = comp.params.find((x) => x.index === sp.index);
+                  if (!dp) continue;
+                  let tv = false;
+                  try { tv = dp.param.isTimeVarying(); } catch (e) {}
+                  const want = !!sp.keyframes;
+                  // ao religar, apaga keyframes antigos do destino desligando antes
+                  if (tv) acts.push(dp.param.createSetTimeVaryingAction(false));
+                  if (want) acts.push(dp.param.createSetTimeVaryingAction(true));
+                }
+                return acts;
+              });
+              // 2b) valores / keyframes
+              comp = await fresh();
+              if (!fx.params.some((sp) => !sp.skip)) { row.effects.push(fr); continue; }
+              tx(p, `${fx.displayName}: valores`, () => {
+                const acts = [];
+                for (const sp of fx.params) {
+                  if (sp.skip) continue;
+                  const dp = comp.params.find((x) => x.index === sp.index);
+                  if (!dp) { fr.errors.push(`${sp.name}: parâmetro não existe no destino`); continue; }
+                  try {
+                    if (sp.keyframes) {
+                      for (const k of sp.keyframes) {
+                        const kf = dp.param.createKeyframe(revive(k.v));
+                        kf.position = tt(dstIn + k.sec);
+                        acts.push(dp.param.createAddKeyframeAction(kf));
+                      }
+                      fr.keyframed++;
+                    } else {
+                      acts.push(dp.param.createSetValueAction(dp.param.createKeyframe(revive(sp.v)), true));
+                      fr.set++;
+                    }
+                  } catch (e) {
+                    fr.errors.push(`${sp.name}: ${e && e.message ? e.message : e}`);
+                  }
+                }
+                return acts;
+              });
+              row.effects.push(fr);
+            }
+          } catch (e) {
+            row.error = String(e && e.message ? e.message : e);
+          }
+          results.push(row);
+        }
+        return {
+          sequence: seq.name,
+          from: src.name,
+          copied: src.effects.map((e) => ({ effect: e.displayName, matchName: e.matchName, skipped_params: e.params.filter((x) => x.skip).map((x) => x.name) })),
+          to: results,
+        };
+      },
+    },
+
+    caption_prepare: {
+      // 1ª metade de create_captions_from_srt: checa a liberação, importa o .srt (bin LEGENDAS) e confirma que
+      // o projeto é o ATIVO (a faixa de legenda só pode ser criada pelo ExtendScript, que só vê o projeto ativo).
+      run: async (a) => {
+        const p = await getProject(a.project_path);
+        const seq = await getSequence(p, a.sequence);
+        const active = await ppro.Project.getActiveProject();
+        if (!active || String(active.path).toLowerCase() !== String(p.path).toLowerCase()) {
+          throw new Error(`a legenda só pode ser criada no projeto ATIVO (ativo agora: ${active && active.path}); ative ${p.path} e tente de novo`);
+        }
+        await requireWrite(p, `criar faixa de legenda a partir de ${String(a.srt_path).split("/").pop()}`);
+        const binName = a.bin || "LEGENDAS";
+        let item = null;
+        const all = await walk(await p.getRootItem(), "", true, []);
+        for (const x of all.filter((x) => x.kind === "clip")) {
+          try {
+            const mp = await ppro.ClipProjectItem.cast(x.item).getMediaFilePath();
+            if (mp && mp.toLowerCase() === String(a.srt_path).toLowerCase()) { item = x; break; }
+          } catch (e) {}
+        }
+        if (!item) {
+          const bin = await findBin(p, binName, true);
+          const ok = await p.importFiles([a.srt_path], true, bin, false);
+          if (!ok) throw new Error(`o Premiere não importou ${a.srt_path}`);
+        }
+        const captionTracks = await seq.getCaptionTrackCount();
+        return { project: p.path, sequence: seq.name, sequence_guid: gstr(seq.guid), srt: a.srt_path, caption_tracks_before: captionTracks, imported: !item };
       },
     },
 
@@ -963,5 +1520,5 @@ module.exports = function createHandlers(ctx) {
         return r === undefined ? null : JSON.parse(JSON.stringify(r, (k, v) => (typeof v === "bigint" ? String(v) : v)));
       },
     },
-  };
+  });
 };
